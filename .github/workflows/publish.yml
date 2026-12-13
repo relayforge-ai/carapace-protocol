@@ -30,8 +30,26 @@ jobs:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           registry-url: https://registry.npmjs.org
+      - name: Use npm CLI with trusted publishing
+        # npm trusted publishing needs Node >= 22.14 and npm >= 11.5.1.
+        # setup-node@v4 writes a placeholder NODE_AUTH_TOKEN into .npmrc.
+        # That token is tried before OIDC, so remove it before any npm command.
+        run: |
+          npm install -g npm@latest
+          node --version
+          npm --version
+          node -e 'const p=process.versions.node.split(".").map(Number); if (p[0]<22 || (p[0]===22 && p[1]<14)) { console.error("Node "+process.version+" is below 22.14.0"); process.exit(1) }'
+          version="$(npm --version)"
+          awk -v v="$version" 'BEGIN {
+            split(v, a, ".")
+            ok = (a[1] > 11) || (a[1] == 11 && a[2] > 5) || (a[1] == 11 && a[2] == 5 && a[3] >= 1)
+            if (!ok) { print "npm " v " is older than 11.5.1" > "/dev/stderr"; exit 1 }
+          }'
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          sed -i '/_authToken/d' "$npmrc"
+          echo "NODE_AUTH_TOKEN=" >> "$GITHUB_ENV"
       - name: Verify tag matches npm version
         working-directory: typescript
         run: |
@@ -48,11 +66,11 @@ jobs:
         run: npm run build
       - name: Publish
         # The release tag is independently tested before registry publication.
+        # Trusted publishing authenticates with the job OIDC token. Do not set
+        # NODE_AUTH_TOKEN or NPM_TOKEN here; a token takes precedence over OIDC.
         if: success()
         working-directory: typescript
         run: npm test && npm publish --provenance
-        env:
-          NODE_AUTH_TOKEN:  ${{ secrets.NPM_TOKEN }}
 
   pypi:
     name: Publish PyPI package
