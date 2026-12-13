@@ -2,6 +2,34 @@
 
 All notable changes to the Carapace Protocol are documented here.
 
+## [0.6.0] — 2026-12-13
+
+### Added
+- **Eval attestations** — `EvalAttestationV1` is signed inside the existing v2
+  Ed25519 and RFC 8785 envelope (`carapace.eval-attestation.v1`). Python
+  (`attest_eval` / `verify_eval`) and TypeScript (`attestEval` / `verifyEval`)
+  cover the subject model, weight and dataset hashes, benchmark suite
+  (`IUK`, `MANDOS`, or `LOOPBENCH`), metrics, tier-3 catastrophic count, and a
+  95% confidence interval `{lower, upper}`.
+- **CLI** — `carapace attest-eval <manifest.json> --key <ed25519.key>` and
+  `carapace verify-eval <attestation.json> --pubkey <pub.key>` (`python -m carapace`
+  and the `carapace` script). A failed check exits non-zero and prints the reason.
+- **Optional MCP guard** — `pip install carapace-sdk[mcp]` installs the MIT
+  `mcp` extra (`mcp>=1.19,<3`). `@carapace_guarded_tool` checks the caller
+  card's Ed25519 signature, expiry, and scopes, then stores a signed v2 tool
+  receipt on `function.last_receipt`. `import carapace` does not import `mcp`.
+- **RFC 0002 (draft)** — `docs/rfcs/0002-wimse-delegation-chain.md` specifies a
+  sibling `delegation_chain` envelope for 0.6.1. No chain code ships in 0.6.0.
+
+### Changed
+- Package version bumped to **0.6.0** on PyPI (`python/pyproject.toml`, root
+  `pyproject.toml`, and `__version__`) and npm (`typescript/package.json`).
+
+### Compatibility
+- 0.5.1 v2 receipt envelopes are unchanged. The published receipt fixture still
+  verifies, and an unknown receipt field such as `delegation_chain` still fails
+  closed.
+
 ## [0.5.1] — 2026-09-19
 
 - Reject expired dictionary cards, invalid/timezone-free expiry and exact expiry

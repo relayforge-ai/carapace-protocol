@@ -141,7 +141,7 @@ export {
   type PostReceiptOptions,
 } from './receipt';
 
-// v0.6.0-dev — benchmark attestation envelopes. Package version stays 0.5.1.
+// v0.6.0 — benchmark attestation envelopes.
 export {
   AttestationValidationError,
   EVAL_ATTESTATION_DOMAIN,
