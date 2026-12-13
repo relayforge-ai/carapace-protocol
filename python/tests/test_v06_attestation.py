@@ -42,8 +42,8 @@ def manifest(**overrides: object) -> dict:
     return base
 
 
-def test_package_version_stays_0_5_1():
-    assert __version__ == "0.5.1"
+def test_package_version_is_0_6_0():
+    assert __version__ == "0.6.0"
 
 
 def test_round_trip_and_json():
@@ -178,7 +178,7 @@ def test_core_import_does_not_require_mcp():
         "import sys; "
         "assert 'mcp' not in sys.modules; "
         "assert 'carapace.mcp' not in sys.modules; "
-        "assert carapace.__version__ == '0.5.1'"
+        "assert carapace.__version__ == '0.6.0'"
     )
     result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
