@@ -19,7 +19,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-asyncio>=0.21"]
+# MIT-licensed official MCP SDK. 2.x exposes MCPServer; 1.x exposes FastMCP.
+mcp = ["mcp>=1.19,<3"]
+dev = ["pytest>=7.0", "pytest-asyncio>=0.21", "mcp>=1.19,<3"]
+
+[project.scripts]
+carapace = "carapace.cli:main"
 
 [project.urls]
 Homepage = "https://relayforge.tools"
