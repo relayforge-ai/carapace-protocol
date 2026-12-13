@@ -100,5 +100,14 @@ from carapace.receipt import (
     post_receipt,
     post_receipt_async,
 )
+from carapace.attestation import (
+    AttestationValidationError,
+    AttestationVerifyResult,
+    BenchmarkSuite,
+    ConfidenceInterval95,
+    EvalAttestationV1,
+    attest_eval,
+    verify_eval,
+)
 
 __version__ = "0.5.1"

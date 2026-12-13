@@ -140,3 +140,18 @@ export {
   type CreateReceiptOptions,
   type PostReceiptOptions,
 } from './receipt';
+
+// v0.6.0-dev — benchmark attestation envelopes. Package version stays 0.5.1.
+export {
+  AttestationValidationError,
+  EVAL_ATTESTATION_DOMAIN,
+  EVAL_PAYLOAD_TYPE,
+  attestEval,
+  parseEvalAttestation,
+  verifyEval,
+  type AttestationVerifyResult,
+  type BenchmarkSuite,
+  type ConfidenceInterval95,
+  type EvalAttestationEnvelope,
+  type EvalAttestationV1,
+} from './attestation';
