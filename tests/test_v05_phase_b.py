@@ -405,7 +405,7 @@ class TestPostReceipt:
 class TestSDKExports:
     def test_version_is_v060(self):
         import carapace
-        assert carapace.__version__ == "0.6.0"
+        assert carapace.__version__ == "0.6.1"
 
     def test_catalog_types_importable_from_top_level(self):
         from carapace import CatalogEntry, CatalogState, GateResult, fetch_catalog, run_gate_check

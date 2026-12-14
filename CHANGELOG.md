@@ -2,7 +2,7 @@
 
 All notable changes to the Carapace Protocol are documented here.
 
-## [0.6.1-dev] — unreleased (WO-CA-003)
+## [0.6.1] — 2026-12-14
 
 ### Added
 - **WIMSE-AIMS DelegationChainV1** — sibling v2 envelope
@@ -28,10 +28,55 @@ All notable changes to the Carapace Protocol are documented here.
   what the signature check verifies. A non-string hop `card_id` fails
   closed.
 
+### Security
+- **WIMSE card binding fails closed.** The check that the leaf hop's
+  `public_key` equals the agent card's owner key ran only when the optional
+  hop `card_id` was set and equal to the card id, so a chain bound to the card
+  through `workload_id` or the leaf `wimse_id` was accepted for any leaf key
+  (reported on #23). Whenever a card is presented, the verifier now requires a
+  non-empty card `id`, a 64-hex `owner.public_key`, a leaf `card_id` that is
+  either null or the card id, a card id among `workload_id` / leaf `wimse_id`
+  / leaf `card_id`, and an owner key equal to the leaf key. TypeScript also
+  skipped the workload binding when the card had no `id`. Without a card a
+  chain verifies for signature, expiry and attenuation only, reports
+  `card_bound: false`, and cannot satisfy `required_scopes`. Python and
+  TypeScript behave the same.
+- **Offline chains must bind a pinned card.** `verify_offline` / `verifyOffline`
+  looked up the pinned card by `workload_id` only and verified the chain with
+  no card binding when that lookup missed. The leaf is now resolved by
+  `workload_id`, leaf `wimse_id`, and leaf `card_id`; at least one pinned card
+  must match and every match must bind. Revocation also covers hop `wimse_id`s.
+- **Signer pins are required.** `verify_delegation_chain_envelope` /
+  `verifyDelegationChainEnvelope` and `verify_offline_trust_bundle` /
+  `verifyOfflineTrustBundle` accepted any self-signed envelope when the
+  optional pin was omitted. `public_key_hex` / `publicKeyHex` is now required.
+- **Strict RFC 3339 timestamps.** TypeScript accepted calendar-invalid dates
+  such as `2027-02-30` (rolled over to March 2) and `24:00` in trust bundles,
+  and did not check bundle timestamps for parseability. Python raised a bare
+  `ValueError` from the verifiers on the same input instead of failing closed,
+  and accepted a `+05:60` offset. Both languages now share one strict parser:
+  four-digit year from 0001, real calendar day, hour 00-23, minute and second
+  00-59, offset `Z` or `±00:00`-`±23:59`, ASCII digits only.
+
+### Fixed
+- **Release workflow.** Publishing now runs only on the release tag, so the
+  provenance statement attests the commit that was built (the v0.6.0 npm
+  dispatch ran on `main` and attested `main`'s commit for a tarball built from
+  the tag). The npm job checks `name`, `version`, `private`,
+  `repository.url` and `publishConfig` before publishing, skips a version that
+  is already live, and fails unless the version becomes visible on npm with a
+  provenance attestation. The PyPI job sets `skip-existing` so a rerun after a
+  partial release does not fail.
+
+### Changed
+- Package version bumped to **0.6.1** on PyPI (`python/pyproject.toml`, root
+  `pyproject.toml`, and `__version__`) and npm (`typescript/package.json`).
+
 ### Compatibility
-- Package versions remain **0.6.0** (no PyPI/npm publish, no release tag).
 - 0.5.1 v2 receipts and EvalAttestationV1 unchanged. Unknown receipt fields
   such as `delegation_chain` still fail closed.
+- Callers of the 0.6.1 chain and bundle verifiers must pass the signer pin.
+  Offline delegation chains need a pinned card for the leaf agent.
 
 ## [0.6.0] — 2026-12-13
 
