@@ -49,6 +49,10 @@ All notable changes to the Carapace Protocol are documented here.
   A revocation entry may be any hop identifier. The previous
   `[A-Za-z0-9_.:/-]` set could not name a percent-encoded, userinfo, or
   query-bearing WIMSE id, so that hop could not be revoked.
+  Hop ids and revocation entries share one rule in both SDKs: no C0, DEL, C1,
+  or lone-surrogate characters, and no leading or trailing whitespace from an
+  explicit set. Python `strip()` and JS `trim()` had disagreed on U+0085,
+  U+001C-U+001F, and U+FEFF, so one SDK loaded bundles the other rejected.
 - **Signer pins are required.** `verify_delegation_chain_envelope` /
   `verifyDelegationChainEnvelope` and `verify_offline_trust_bundle` /
   `verifyOfflineTrustBundle` accepted any self-signed envelope when the

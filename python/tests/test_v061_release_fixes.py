@@ -309,6 +309,79 @@ def test_offline_revocation_covers_wimse_id_outside_the_legacy_charset(wimse_id)
             _bundle(human, [_card(caller)], revoked=[banned])
 
 
+# Shared with typescript/test/v061_release_fixes.test.js. Python strip() and JS
+# trim() disagree on U+0085, U+001C-U+001F and U+FEFF; lone surrogates only
+# failed later, in hashing, with language-specific messages.
+IDENTIFIER_CASES = [
+    ("spiffe://plant/agent/dawes%2d12b", "ok"),
+    ("spiffe://plant/agent/caf\u00e9", "ok"),
+    ("spiffe://plant/agent/cafe\u0301", "ok"),
+    ("spiffe://plant/agent/a b", "ok"),
+    ("spiffe://plant/agent/a\u200bb", "ok"),
+    ("spiffe://plant/agent/a\ufeffb", "ok"),
+    ("spiffe://plant/agent/\U0001f600", "ok"),
+    ("x" * 512, "ok"),
+    ("\U0001f600" * 512, "ok"),
+    ("", "shape"),
+    ("x" * 513, "shape"),
+    ("\U0001f600" * 513, "shape"),
+    (" spiffe://plant/agent/a", "shape"),
+    ("spiffe://plant/agent/a\u00a0", "shape"),
+    ("spiffe://plant/agent/a\u2028", "shape"),
+    ("spiffe://plant/agent/a\u3000", "shape"),
+    ("spiffe://plant/agent/a\x85", "shape"),
+    ("spiffe://plant/agent/a\x1c", "shape"),
+    ("spiffe://plant/agent/a\ufeff", "shape"),
+    ("\ufeffspiffe://plant/agent/a", "shape"),
+    ("spiffe://plant/agent/a\x1fb", "control"),
+    ("spiffe://plant/agent/a\x7fb", "control"),
+    ("spiffe://plant/agent/a\x80b", "control"),
+    ("spiffe://plant/agent/a\x85b", "control"),
+    ("spiffe://plant/agent/a\x9fb", "control"),
+    ("spiffe://plant/agent/a\ud800b", "control"),
+    ("spiffe://plant/agent/a\udc00", "control"),
+]
+
+
+@pytest.mark.parametrize(("value", "expected"), IDENTIFIER_CASES)
+def test_revocation_entries_and_hop_ids_share_one_identifier_rule(value, expected):
+    human, caller = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    hop_kwargs = dict(index=0, wimse_id="spiffe://plant/agent/x", public_key=_hex(caller), scopes=[SCOPE])
+    if expected == "ok":
+        build_hop(card_id=value, expires_at=_future(), **hop_kwargs)
+        bundle = _bundle(human, [], revoked=[value])
+        assert bundle["payload"]["revocation_snapshot"]["revoked_card_ids"] == [value]
+        return
+    message = {
+        "shape": "card_id must be a non-empty string of at most 512 characters",
+        "control": "card_id must not contain control characters",
+    }[expected]
+    with pytest.raises(WimseValidationError) as hop_error:
+        build_hop(card_id=value, expires_at=_future(), **hop_kwargs)
+    assert str(hop_error.value) == message
+    with pytest.raises(TrustBundleValidationError) as bundle_error:
+        _bundle(human, [], revoked=[value])
+    assert str(bundle_error.value) == "revoked_card_ids entries must be non-empty identifiers"
+
+
+@pytest.mark.parametrize(
+    ("revoked", "carried"),
+    [
+        ("spiffe://plant/agent/dawes-12b", "spiffe://plant/agent/dawes%2d12b"),
+        ("spiffe://plant/agent/dawes%2d12b", "spiffe://plant/agent/dawes-12b"),
+        ("spiffe://plant/agent/caf\u00e9", "spiffe://plant/agent/cafe\u0301"),
+    ],
+)
+def test_revocation_matches_hop_ids_as_exact_strings(revoked, carried):
+    """No decoding or normalization: revocation and card binding compare the same raw string."""
+    human, caller = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    chain = _chain(human, caller, card_id=None, workload_id="agent-caller", wimse_id=carried)
+    trusted = [_hex(human)]
+    assert verify_offline(chain, _bundle(human, [_card(caller)], revoked=[revoked]), trusted_bundle_keys=trusted).ok
+    exact = verify_offline(chain, _bundle(human, [_card(caller)], revoked=[carried]), trusted_bundle_keys=trusted)
+    assert (exact.ok, exact.reason) == (False, "revoked card")
+
+
 def test_bundle_verification_requires_a_pinned_key():
     issuer = Ed25519PrivateKey.generate()
     bundle = _bundle(issuer, [])

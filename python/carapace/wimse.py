@@ -56,6 +56,12 @@ _OWNER_KEY = re.compile(r"[0-9a-fA-F]{64}\Z")
 _SAFE_INT = 2**53 - 1
 _ROLE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z")
 _SCOPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/*-]{0,127}\Z")
+# Union of what Python str.strip() and JS String.prototype.trim() remove. Spelled
+# out so both SDKs accept and reject exactly the same identifiers.
+_EDGE_SPACE = frozenset(
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
 class WimseValidationError(ValueError):
@@ -101,10 +107,32 @@ def parse_rfc3339(value: Any) -> datetime | None:
         return None
 
 
+def identifier_defect(value: Any, limit: int) -> str | None:
+    """``"shape"`` or ``"control"`` when ``value`` is not an identifier string, else None.
+
+    Shared by hop ids and revocation entries, so every id a chain can carry can
+    also be revoked. Control means C0, DEL, C1, or a lone UTF-16 surrogate.
+    """
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > limit
+        or value[0] in _EDGE_SPACE
+        or value[-1] in _EDGE_SPACE
+    ):
+        return "shape"
+    for char in value:
+        point = ord(char)
+        if point < 32 or 127 <= point <= 159 or 0xD800 <= point <= 0xDFFF:
+            return "control"
+    return None
+
+
 def _text(value: Any, field: str, limit: int) -> str:
-    if not isinstance(value, str) or value != value.strip() or not value or len(value) > limit:
+    defect = identifier_defect(value, limit)
+    if defect == "shape":
         raise WimseValidationError(f"{field} must be a non-empty string of at most {limit} characters")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if defect == "control":
         raise WimseValidationError(f"{field} must not contain control characters")
     return value
 

@@ -42,6 +42,12 @@ const RFC3339 = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{
 const OWNER_KEY = /^[0-9a-fA-F]{64}$/;
 const ROLE = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/;
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9_.:/*-]{0,127}$/;
+// Union of what Python str.strip() and JS String.prototype.trim() remove. Spelled
+// out so both SDKs accept and reject exactly the same identifiers.
+const EDGE_SPACE = new Set(
+  '\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005' +
+    '\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff',
+);
 const SAFE_INT = 2 ** 53 - 1;
 
 export interface DelegationHop {
@@ -136,17 +142,35 @@ export class WimseValidationError extends Error {
   }
 }
 
-function text(value: unknown, field: string, limit: number): string {
-  if (typeof value !== 'string' || value !== value.trim() || value.length === 0 || Array.from(value).length > limit) {
-    throw new WimseValidationError(`${field} must be a non-empty string of at most ${limit} characters`);
+/**
+ * 'shape' or 'control' when `value` is not an identifier string, else null.
+ * Shared by hop ids and revocation entries, so every id a chain can carry can
+ * also be revoked. Control means C0, DEL, C1, or a lone UTF-16 surrogate.
+ */
+export function identifierDefect(value: unknown, limit: number): 'shape' | 'control' | null {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    Array.from(value).length > limit ||
+    EDGE_SPACE.has(value[0]) ||
+    EDGE_SPACE.has(value[value.length - 1])
+  ) {
+    return 'shape';
   }
   for (const char of value) {
     const point = char.codePointAt(0)!;
-    if (point < 32 || point === 127) {
-      throw new WimseValidationError(`${field} must not contain control characters`);
-    }
+    if (point < 32 || (point >= 127 && point <= 159) || (point >= 0xd800 && point <= 0xdfff)) return 'control';
   }
-  return value;
+  return null;
+}
+
+function text(value: unknown, field: string, limit: number): string {
+  const defect = identifierDefect(value, limit);
+  if (defect === 'shape') {
+    throw new WimseValidationError(`${field} must be a non-empty string of at most ${limit} characters`);
+  }
+  if (defect === 'control') throw new WimseValidationError(`${field} must not contain control characters`);
+  return value as string;
 }
 
 function absoluteUri(value: unknown, field: string): string {

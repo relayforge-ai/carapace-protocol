@@ -22,6 +22,7 @@ from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
 from .wimse import DOMAIN as WIMSE_DOMAIN
 from .wimse import (
     MAX_CLOCK_SKEW_SECONDS,
+    identifier_defect,
     leaf_aliases,
     parse_rfc3339,
     verify_delegation_chain_envelope,
@@ -82,9 +83,7 @@ def _revocable_id(value: Any, field: str) -> str:
     query strings, and other URIs ``parse_hop`` allows. Those hops then could
     not appear on the revocation list.
     """
-    if not isinstance(value, str) or value != value.strip() or not value or len(value) > 512:
-        raise TrustBundleValidationError(f"{field} entries must be non-empty identifiers")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if identifier_defect(value, 512) is not None:
         raise TrustBundleValidationError(f"{field} entries must be non-empty identifiers")
     return value
 

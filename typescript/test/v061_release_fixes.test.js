@@ -256,6 +256,81 @@ test('offline revocation covers a wimse_id outside the legacy identifier charset
   }
 });
 
+// Shared with python/tests/test_v061_release_fixes.py. Python strip() and JS
+// trim() disagree on U+0085, U+001C-U+001F and U+FEFF; lone surrogates only
+// failed later, in hashing, with language-specific messages.
+const IDENTIFIER_CASES = [
+  ['spiffe://plant/agent/dawes%2d12b', 'ok'],
+  ['spiffe://plant/agent/caf\u00e9', 'ok'],
+  ['spiffe://plant/agent/cafe\u0301', 'ok'],
+  ['spiffe://plant/agent/a b', 'ok'],
+  ['spiffe://plant/agent/a\u200bb', 'ok'],
+  ['spiffe://plant/agent/a\ufeffb', 'ok'],
+  ['spiffe://plant/agent/\u{1f600}', 'ok'],
+  ['x'.repeat(512), 'ok'],
+  ['\u{1f600}'.repeat(512), 'ok'],
+  ['', 'shape'],
+  ['x'.repeat(513), 'shape'],
+  ['\u{1f600}'.repeat(513), 'shape'],
+  [' spiffe://plant/agent/a', 'shape'],
+  ['spiffe://plant/agent/a\u00a0', 'shape'],
+  ['spiffe://plant/agent/a\u2028', 'shape'],
+  ['spiffe://plant/agent/a\u3000', 'shape'],
+  ['spiffe://plant/agent/a\x85', 'shape'],
+  ['spiffe://plant/agent/a\x1c', 'shape'],
+  ['spiffe://plant/agent/a\ufeff', 'shape'],
+  ['\ufeffspiffe://plant/agent/a', 'shape'],
+  ['spiffe://plant/agent/a\x1fb', 'control'],
+  ['spiffe://plant/agent/a\x7fb', 'control'],
+  ['spiffe://plant/agent/a\x80b', 'control'],
+  ['spiffe://plant/agent/a\x85b', 'control'],
+  ['spiffe://plant/agent/a\x9fb', 'control'],
+  ['spiffe://plant/agent/a\ud800b', 'control'],
+  ['spiffe://plant/agent/a\udc00', 'control'],
+];
+
+test('revocation entries and hop ids share one identifier rule', async () => {
+  const [human, caller] = await Promise.all([keyPair(), keyPair()]);
+  const hopOpts = { index: 0, wimse_id: 'spiffe://plant/agent/x', public_key: await pubHex(caller), scopes: [SCOPE] };
+  const messages = {
+    shape: 'card_id must be a non-empty string of at most 512 characters',
+    control: 'card_id must not contain control characters',
+  };
+  for (const [value, expected] of IDENTIFIER_CASES) {
+    const label = JSON.stringify(value).slice(0, 60);
+    const hop = () => buildHop({ ...hopOpts, card_id: value, expires_at: future() });
+    const signed = () => bundle(human, [], [value]);
+    if (expected === 'ok') {
+      await hop();
+      assert.deepEqual((await signed()).payload.revocation_snapshot.revoked_card_ids, [value], label);
+      continue;
+    }
+    await assert.rejects(hop, (err) => err.name === 'WimseValidationError' && err.message === messages[expected], label);
+    await assert.rejects(
+      signed,
+      (err) => err.name === 'TrustBundleValidationError' && err.message === 'revoked_card_ids entries must be non-empty identifiers',
+      label,
+    );
+  }
+});
+
+test('revocation matches hop ids as exact strings', async () => {
+  const [human, caller] = await Promise.all([keyPair(), keyPair()]);
+  const trustedBundleKeys = [await pubHex(human)];
+  const pairs = [
+    ['spiffe://plant/agent/dawes-12b', 'spiffe://plant/agent/dawes%2d12b'],
+    ['spiffe://plant/agent/dawes%2d12b', 'spiffe://plant/agent/dawes-12b'],
+    ['spiffe://plant/agent/caf\u00e9', 'spiffe://plant/agent/cafe\u0301'],
+  ];
+  for (const [revoked, carried] of pairs) {
+    const envelope = await chain(human, caller, { card_id: null, workload_id: 'agent-caller', wimse_id: carried });
+    const other = await verifyOffline(envelope, await bundle(human, [await card(caller)], [revoked]), { trustedBundleKeys });
+    assert.equal(other.ok, true, carried);
+    const exact = await verifyOffline(envelope, await bundle(human, [await card(caller)], [carried]), { trustedBundleKeys });
+    assert.deepEqual([exact.ok, exact.reason], [false, 'revoked card'], carried);
+  }
+});
+
 test('bundle verification requires a pinned key', async () => {
   const issuer = await keyPair();
   const signed = await bundle(issuer, []);

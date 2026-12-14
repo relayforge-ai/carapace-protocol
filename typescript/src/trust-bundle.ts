@@ -9,6 +9,7 @@ import {
   WIMSE_CHAIN_DOMAIN,
   WIMSE_CHAIN_PAYLOAD_TYPE,
   MAX_CLOCK_SKEW_SECONDS,
+  identifierDefect,
   leafAliases,
   parseRfc3339,
   verifyDelegationChainEnvelope,
@@ -104,16 +105,10 @@ function revocableId(value: unknown, field: string): string {
   // Same strings a hop wimse_id or card_id can carry. The previous
   // [A-Za-z0-9_.:/-] set could not name a percent-encoded WIMSE id, so that
   // hop could not be revoked.
-  if (typeof value !== 'string' || value !== value.trim() || value.length === 0 || Array.from(value).length > 512) {
+  if (identifierDefect(value, 512) !== null) {
     throw new TrustBundleValidationError(`${field} entries must be non-empty identifiers`);
   }
-  for (const char of value) {
-    const point = char.codePointAt(0)!;
-    if (point < 32 || point === 127) {
-      throw new TrustBundleValidationError(`${field} entries must be non-empty identifiers`);
-    }
-  }
-  return value;
+  return value as string;
 }
 
 function idList(value: unknown, field: string): string[] {
