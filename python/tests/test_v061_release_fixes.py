@@ -8,7 +8,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
+from carapace.attestation import AttestationValidationError, attest_eval
 from carapace.mcp import CarapaceGuardError, carapace_guarded_tool, sign_agent_card
+from carapace.receipt import create_receipt
+from carapace.receipt_protocol import FIELDS as RECEIPT_FIELDS
+from carapace.receipt_protocol import content_hash
 from carapace.trust_bundle import (
     TrustBundleValidationError,
     create_offline_trust_bundle,
@@ -362,6 +366,108 @@ def test_revocation_entries_and_hop_ids_share_one_identifier_rule(value, expecte
     with pytest.raises(TrustBundleValidationError) as bundle_error:
         _bundle(human, [], revoked=[value])
     assert str(bundle_error.value) == "revoked_card_ids entries must be non-empty identifiers"
+
+
+_IDENTIFIER_MESSAGES = {
+    "shape": "{field} must be a non-empty string of at most 512 characters",
+    "control": "{field} must not contain control characters",
+}
+
+# Shared with typescript/test/v061_release_fixes.test.js. Forgeable ids (they
+# hash): C1, U+0085 inside and at an edge, and an edge BOM.
+FORGED_IDS = [
+    ("agent\x80caller", "control"),
+    ("agent\x9fcaller", "control"),
+    ("agent\x85caller", "control"),
+    ("agent-caller\x85", "shape"),
+    ("\ufeffagent-caller", "shape"),
+    ("agent-caller\ufeff", "shape"),
+]
+
+
+def _manifest(issuer_card_id: str) -> dict:
+    return {
+        "subject_model": "aria-eval-demo",
+        "weights_sha256": "ab" * 32,
+        "benchmark_suite": "IUK",
+        "suite_version": "1.2.0",
+        "dataset_manifest_sha256": "cd" * 32,
+        "metrics": {"accuracy": 0.91},
+        "tier3_catastrophic_count": 0,
+        "ci_95": {"lower": 0.88, "upper": 0.94},
+        "issuer_card_id": issuer_card_id,
+    }
+
+
+def _accepts(build) -> bool:
+    try:
+        build()
+    except (ValueError, TypeError):
+        return False
+    return True
+
+
+@pytest.mark.parametrize(("value", "expected"), IDENTIFIER_CASES)
+def test_every_credential_id_is_revocable_and_every_revocable_id_is_issuable(value, expected):
+    """Invariant: a credential accepts an id iff the revocation list accepts it."""
+    issuer = Ed25519PrivateKey.generate()
+    revocable = _accepts(lambda: _bundle(issuer, [], revoked=[value]))
+    receipt_ok = _accepts(lambda: create_receipt("t", {}, agent_id=value, private_key_bytes=_seed(issuer)))
+    attestation_ok = _accepts(lambda: attest_eval(_manifest(value), issuer))
+    assert receipt_ok == attestation_ok == revocable == (expected == "ok")
+    if expected == "ok":
+        return
+    with pytest.raises(ValueError) as receipt_error:
+        create_receipt("t", {}, agent_id=value, private_key_bytes=_seed(issuer))
+    assert str(receipt_error.value) == "Invalid agent_id"
+    with pytest.raises(AttestationValidationError) as attestation_error:
+        attest_eval(_manifest(value), issuer)
+    assert str(attestation_error.value) == _IDENTIFIER_MESSAGES[expected].format(field="issuer_card_id")
+
+
+@pytest.mark.parametrize("value", [value for value, expected in IDENTIFIER_CASES if expected == "ok"])
+def test_valid_receipt_and_attestation_ids_are_revoked_offline(value):
+    issuer = Ed25519PrivateKey.generate()
+    trusted = [_hex(issuer)]
+    receipt = create_receipt("t", {}, agent_id=value, private_key_bytes=_seed(issuer))
+    attestation = attest_eval(_manifest(value), issuer)
+    clean, revoked = _bundle(issuer, []), _bundle(issuer, [], revoked=[value])
+    for document in (receipt, attestation):
+        assert verify_offline(document, clean, trusted_bundle_keys=trusted).ok is True
+        result = verify_offline(document, revoked, trusted_bundle_keys=trusted)
+        assert (result.ok, result.reason) == (False, "revoked card")
+
+
+def _forge_receipt(issuer: Ed25519PrivateKey, agent_id: str) -> dict:
+    receipt = create_receipt("t", {}, agent_id="agent-caller", private_key_bytes=_seed(issuer))
+    receipt["agent_id"] = agent_id
+    receipt["call_hash"] = content_hash({field: receipt[field] for field in RECEIPT_FIELDS})
+    receipt["signature"] = issuer.sign(receipt["call_hash"].encode("ascii")).hex()
+    return receipt
+
+
+def _forge_attestation(issuer: Ed25519PrivateKey, issuer_card_id: str) -> dict:
+    envelope = attest_eval(_manifest("agent-caller"), issuer)
+    envelope["payload"]["issuer_card_id"] = issuer_card_id
+    body = {field: envelope[field] for field in ("envelope_version", "domain", "payload_type", "payload", "public_key")}
+    envelope["content_hash"] = content_hash(body)
+    envelope["signature"] = issuer.sign(envelope["content_hash"].encode("ascii")).hex()
+    return envelope
+
+
+@pytest.mark.parametrize(("value", "expected"), FORGED_IDS)
+def test_signed_credentials_with_unrevocable_ids_fail_offline(value, expected):
+    """A signed receipt or attestation whose id no revocation list can name must not verify."""
+    issuer = Ed25519PrivateKey.generate()
+    trusted = [_hex(issuer)]
+    with pytest.raises(TrustBundleValidationError):
+        _bundle(issuer, [], revoked=[value])
+    bundle = _bundle(issuer, [])
+    receipt = verify_offline(_forge_receipt(issuer, value), bundle, trusted_bundle_keys=trusted)
+    assert (receipt.ok, receipt.reason) == (False, "receipt verification failed")
+    attestation = verify_offline(_forge_attestation(issuer, value), bundle, trusted_bundle_keys=trusted)
+    reason = "invalid attestation payload: " + _IDENTIFIER_MESSAGES[expected].format(field="issuer_card_id")
+    assert (attestation.ok, attestation.reason) == (False, reason)
 
 
 @pytest.mark.parametrize(

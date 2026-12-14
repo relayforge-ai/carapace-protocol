@@ -20,7 +20,7 @@ else:  # pragma: no cover
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from .receipt_protocol import HEX128, HEX64, content_hash
+from .receipt_protocol import HEX128, HEX64, content_hash, identifier_defect
 
 DOMAIN = "carapace.eval-attestation.v1"
 PAYLOAD_TYPE = "EvalAttestationV1"
@@ -82,11 +82,12 @@ def parse_benchmark_suite(value: Any) -> BenchmarkSuite:
 
 
 def _text(value: Any, field: str, limit: int) -> str:
-    if not isinstance(value, str) or value != value.strip() or not value or len(value) > limit:
+    defect = identifier_defect(value, limit)
+    if defect == "shape":
         raise AttestationValidationError(
             f"{field} must be a non-empty string of at most {limit} characters"
         )
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if defect == "control":
         raise AttestationValidationError(f"{field} must not contain control characters")
     return value
 

@@ -18,11 +18,10 @@ from .attestation import PAYLOAD_TYPE as ATTESTATION_PAYLOAD
 from .attestation import verify_eval
 from .receipt import verify_receipt
 from .receipt_protocol import DOMAIN as RECEIPT_DOMAIN
-from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
+from .receipt_protocol import HEX128, HEX64, content_hash, identifier_defect, json_snapshot
 from .wimse import DOMAIN as WIMSE_DOMAIN
 from .wimse import (
     MAX_CLOCK_SKEW_SECONDS,
-    identifier_defect,
     leaf_aliases,
     parse_rfc3339,
     verify_delegation_chain_envelope,

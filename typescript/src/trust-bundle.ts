@@ -2,14 +2,13 @@
  * OfflineTrustBundleV1 for air-gapped Purdue L2/L3 verification.
  * Zero network I/O during verifyOffline.
  */
-import { contentHash, jsonSnapshot } from './receipt-protocol';
+import { contentHash, identifierDefect, jsonSnapshot } from './receipt-protocol';
 import { verifyReceipt } from './receipt';
 import { verifyEval } from './attestation';
 import {
   WIMSE_CHAIN_DOMAIN,
   WIMSE_CHAIN_PAYLOAD_TYPE,
   MAX_CLOCK_SKEW_SECONDS,
-  identifierDefect,
   leafAliases,
   parseRfc3339,
   verifyDelegationChainEnvelope,

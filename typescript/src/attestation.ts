@@ -3,7 +3,7 @@
  * The digest construction matches receipt v2: RFC 8785, SHA-256, Ed25519 over
  * the ASCII hex digest. Receipt verification is unchanged.
  */
-import { contentHash } from './receipt-protocol';
+import { contentHash, identifierDefect } from './receipt-protocol';
 
 export const EVAL_ATTESTATION_DOMAIN = 'carapace.eval-attestation.v1';
 export const EVAL_PAYLOAD_TYPE = 'EvalAttestationV1';
@@ -91,16 +91,12 @@ function parseSuite(value: unknown): BenchmarkSuite {
 }
 
 function text(value: unknown, field: string, limit: number): string {
-  if (typeof value !== 'string' || value !== value.trim() || value.length === 0 || Array.from(value).length > limit) {
+  const defect = identifierDefect(value, limit);
+  if (defect === 'shape') {
     throw new AttestationValidationError(`${field} must be a non-empty string of at most ${limit} characters`);
   }
-  for (const char of value) {
-    const point = char.codePointAt(0)!;
-    if (point < 32 || point === 127) {
-      throw new AttestationValidationError(`${field} must not contain control characters`);
-    }
-  }
-  return value;
+  if (defect === 'control') throw new AttestationValidationError(`${field} must not contain control characters`);
+  return value as string;
 }
 
 function hashHex(value: unknown, field: string): string {

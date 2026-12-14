@@ -1,6 +1,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
+const { attestEval } = require('../dist/attestation.js');
+const { createReceipt } = require('../dist/receipt.js');
+const { FIELDS: RECEIPT_FIELDS, contentHash } = require('../dist/receipt-protocol.js');
 const { buildHop, createDelegationChain, parseRfc3339, verifyDelegationChainEnvelope } = require('../dist/wimse.js');
 const {
   createOfflineTrustBundle,
@@ -311,6 +314,118 @@ test('revocation entries and hop ids share one identifier rule', async () => {
       (err) => err.name === 'TrustBundleValidationError' && err.message === 'revoked_card_ids entries must be non-empty identifiers',
       label,
     );
+  }
+});
+
+const IDENTIFIER_MESSAGES = {
+  shape: (field) => `${field} must be a non-empty string of at most 512 characters`,
+  control: (field) => `${field} must not contain control characters`,
+};
+
+// Shared with python/tests/test_v061_release_fixes.py. Forgeable ids (they
+// hash): C1, U+0085 inside and at an edge, and an edge BOM.
+const FORGED_IDS = [
+  ['agent\x80caller', 'control'],
+  ['agent\x9fcaller', 'control'],
+  ['agent\x85caller', 'control'],
+  ['agent-caller\x85', 'shape'],
+  ['\ufeffagent-caller', 'shape'],
+  ['agent-caller\ufeff', 'shape'],
+];
+
+function manifest(issuerCardId) {
+  return {
+    subject_model: 'aria-eval-demo',
+    weights_sha256: 'ab'.repeat(32),
+    benchmark_suite: 'IUK',
+    suite_version: '1.2.0',
+    dataset_manifest_sha256: 'cd'.repeat(32),
+    metrics: { accuracy: 0.91 },
+    tier3_catastrophic_count: 0,
+    ci_95: { lower: 0.88, upper: 0.94 },
+    issuer_card_id: issuerCardId,
+  };
+}
+
+async function accepts(build) {
+  try {
+    await build();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('a credential accepts an id iff the revocation list accepts it', async () => {
+  const issuer = await keyPair();
+  for (const [value, expected] of IDENTIFIER_CASES) {
+    const label = JSON.stringify(value).slice(0, 60);
+    const receipt = () => createReceipt('t', {}, null, { agentId: value, keyPair: issuer });
+    const attestation = () => attestEval(manifest(value), issuer);
+    const revocable = await accepts(() => bundle(issuer, [], [value]));
+    const outcomes = [await accepts(receipt), await accepts(attestation), revocable];
+    assert.deepEqual(outcomes, Array(3).fill(expected === 'ok'), label);
+    if (expected === 'ok') continue;
+    await assert.rejects(receipt, (err) => err.message === 'Invalid agent_id', label);
+    await assert.rejects(
+      attestation,
+      (err) => err.name === 'AttestationValidationError' && err.message === IDENTIFIER_MESSAGES[expected]('issuer_card_id'),
+      label,
+    );
+  }
+});
+
+test('valid receipt and attestation ids are revoked offline', async () => {
+  const issuer = await keyPair();
+  const trustedBundleKeys = [await pubHex(issuer)];
+  const clean = await bundle(issuer, []);
+  for (const [value] of IDENTIFIER_CASES.filter(([, expected]) => expected === 'ok')) {
+    const label = JSON.stringify(value).slice(0, 60);
+    const revoked = await bundle(issuer, [], [value]);
+    const receipt = await createReceipt('t', {}, null, { agentId: value, keyPair: issuer });
+    const attestation = await attestEval(manifest(value), issuer);
+    for (const document of [receipt, attestation]) {
+      assert.equal((await verifyOffline(document, clean, { trustedBundleKeys })).ok, true, label);
+      const result = await verifyOffline(document, revoked, { trustedBundleKeys });
+      assert.deepEqual([result.ok, result.reason], [false, 'revoked card'], label);
+    }
+  }
+});
+
+async function signDigest(keys, digest) {
+  const signature = await crypto.subtle.sign('Ed25519', keys.privateKey, new TextEncoder().encode(digest));
+  return Array.from(new Uint8Array(signature), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function forgeReceipt(issuer, agentId) {
+  const receipt = await createReceipt('t', {}, null, { agentId: 'agent-caller', keyPair: issuer });
+  receipt.agent_id = agentId;
+  receipt.call_hash = await contentHash(Object.fromEntries(RECEIPT_FIELDS.map((field) => [field, receipt[field]])));
+  receipt.signature = await signDigest(issuer, receipt.call_hash);
+  return receipt;
+}
+
+async function forgeAttestation(issuer, issuerCardId) {
+  const envelope = await attestEval(manifest('agent-caller'), issuer);
+  envelope.payload.issuer_card_id = issuerCardId;
+  const { envelope_version, domain, payload_type, payload, public_key } = envelope;
+  envelope.content_hash = await contentHash({ envelope_version, domain, payload_type, payload, public_key });
+  envelope.signature = await signDigest(issuer, envelope.content_hash);
+  return envelope;
+}
+
+test('signed credentials with ids no revocation list can name fail offline', async () => {
+  const issuer = await keyPair();
+  const trustedBundleKeys = [await pubHex(issuer)];
+  const clean = await bundle(issuer, []);
+  for (const [value, expected] of FORGED_IDS) {
+    const label = JSON.stringify(value);
+    await assert.rejects(() => bundle(issuer, [], [value]), /non-empty identifiers/, label);
+    const receipt = await verifyOffline(await forgeReceipt(issuer, value), clean, { trustedBundleKeys });
+    assert.deepEqual([receipt.ok, receipt.reason], [false, 'receipt verification failed'], label);
+    const attestation = await verifyOffline(await forgeAttestation(issuer, value), clean, { trustedBundleKeys });
+    const reason = `invalid attestation payload: ${IDENTIFIER_MESSAGES[expected]('issuer_card_id')}`;
+    assert.deepEqual([attestation.ok, attestation.reason], [false, reason], label);
   }
 });
 

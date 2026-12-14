@@ -53,6 +53,18 @@ All notable changes to the Carapace Protocol are documented here.
   or lone-surrogate characters, and no leading or trailing whitespace from an
   explicit set. Python `strip()` and JS `trim()` had disagreed on U+0085,
   U+001C-U+001F, and U+FEFF, so one SDK loaded bundles the other rejected.
+- **Every id checked against `revoked_card_ids` can be revoked.** Receipt
+  `agent_id` was only checked for "non-empty, at most 512", and attestation
+  `issuer_card_id` used the old `strip()` / `trim()` and C0/DEL check. A
+  signed receipt or attestation whose id held a C1 character, U+0085, or an
+  edge U+FEFF verified offline but could not be put on the revocation list.
+  Python also issued an attestation with `issuer_card_id` `"\ufeffissuer"`
+  that TypeScript rejected. Receipt `agent_id`, attestation text fields
+  (`issuer_card_id`, `subject_model`), chain `workload_id`, hop ids, and
+  revocation entries now share one predicate (`identifier_defect` /
+  `identifierDefect`), at issue and at verify time, with the same error
+  messages in both SDKs. A test pins the invariant: a credential accepts an id
+  exactly when the revocation list does.
 - **Signer pins are required.** `verify_delegation_chain_envelope` /
   `verifyDelegationChainEnvelope` and `verify_offline_trust_bundle` /
   `verifyOfflineTrustBundle` accepted any self-signed envelope when the
@@ -80,8 +92,11 @@ All notable changes to the Carapace Protocol are documented here.
   `pyproject.toml`, and `__version__`) and npm (`typescript/package.json`).
 
 ### Compatibility
-- 0.5.1 v2 receipts and EvalAttestationV1 unchanged. Unknown receipt fields
-  such as `delegation_chain` still fail closed.
+- 0.5.1 v2 receipts and EvalAttestationV1 keep the same wire format. Unknown
+  receipt fields such as `delegation_chain` still fail closed. A receipt
+  `agent_id` or attestation `issuer_card_id` / `subject_model` with a control
+  character or leading/trailing whitespace from the shared set is now
+  rejected.
 - Callers of the 0.6.1 chain and bundle verifiers must pass the signer pin.
   Offline delegation chains need a pinned card for the leaf agent.
 
