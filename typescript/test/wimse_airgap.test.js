@@ -53,7 +53,7 @@ async function chainFor(humanKeys, agentKeys, opts = {}) {
   const hop = await buildHop({
     index: 0,
     wimse_id: 'spiffe://plant/agent/dawes-12b',
-    card_id: opts.card_id || 'agent-caller',
+    card_id: 'card_id' in opts ? opts.card_id : 'agent-caller',
     public_key: agentPub,
     scopes: opts.hop_scopes || opts.granted || ['carapace:read:plc'],
     expires_at: expires,
@@ -167,7 +167,7 @@ test('offline verification rejects revoked card and expired bundle', async () =>
     validHours: 1,
     issuedAt: past(120),
   });
-  const expiredCheck = await verifyOfflineTrustBundle(expired);
+  const expiredCheck = await verifyOfflineTrustBundle(expired, { publicKeyHex: issuerPub });
   assert.equal(expiredCheck.ok, false);
   assert.equal(expiredCheck.reason, 'trust bundle expired');
 });
@@ -188,10 +188,15 @@ test('chain with future issued_at is not yet valid', async () => {
     issued_at: iso(start),
     expires_at: iso(start + 60 * 60_000),
   });
-  const early = await verifyDelegationChainEnvelope(chain, { agentCard: card, requiredScopes: ['carapace:read:plc'] });
+  const early = await verifyDelegationChainEnvelope(chain, {
+    publicKeyHex: chain.public_key,
+    agentCard: card,
+    requiredScopes: ['carapace:read:plc'],
+  });
   assert.equal(early.ok, false);
   assert.equal(early.reason, 'human delegation not yet valid');
   const onTime = await verifyDelegationChainEnvelope(chain, {
+    publicKeyHex: chain.public_key,
     agentCard: card,
     requiredScopes: ['carapace:read:plc'],
     now: new Date(start + 60_000),
@@ -223,7 +228,7 @@ test('bundle with future issued_at is not yet valid', async () => {
     validHours: 1,
     issuedAt: future(60 * 24 * 30),
   });
-  const result = await verifyOfflineTrustBundle(bundle);
+  const result = await verifyOfflineTrustBundle(bundle, { publicKeyHex: issuerPub });
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'trust bundle not yet valid');
 });
@@ -233,6 +238,8 @@ test('revoked intermediate hop card rejects the chain offline', async () => {
   const orchestrator = await keyPair();
   const leaf = await keyPair();
   const humanPub = hexOf(await crypto.subtle.exportKey('raw', human.publicKey));
+  const leafPub = hexOf(await crypto.subtle.exportKey('raw', leaf.publicKey));
+  const leafCard = { id: 'agent-leaf', capabilities: [{ id: 'carapace:read:plc' }], owner: { public_key: leafPub } };
   const expires = future(30);
   const hop0 = await buildHop({
     index: 0,
@@ -246,7 +253,7 @@ test('revoked intermediate hop card rejects the chain offline', async () => {
     index: 1,
     wimse_id: 'spiffe://plant/agent/leaf',
     card_id: 'agent-leaf',
-    public_key: hexOf(await crypto.subtle.exportKey('raw', leaf.publicKey)),
+    public_key: leafPub,
     scopes: ['carapace:read:plc'],
     expires_at: expires,
     parent: hop0,
@@ -260,11 +267,11 @@ test('revoked intermediate hop card rejects the chain offline', async () => {
     keyPair: human,
     expires_at: expires,
   });
-  const clean = await createOfflineTrustBundle({ issuerPublicKeys: [humanPub], pinnedCards: [], keyPair: human });
+  const clean = await createOfflineTrustBundle({ issuerPublicKeys: [humanPub], pinnedCards: [leafCard], keyPair: human });
   assert.equal((await verifyOffline(chain, clean, { trustedBundleKeys: [humanPub] })).ok, true);
   const revoked = await createOfflineTrustBundle({
     issuerPublicKeys: [humanPub],
-    pinnedCards: [],
+    pinnedCards: [leafCard],
     revokedCardIds: ['revoked-orchestrator'],
     keyPair: human,
   });

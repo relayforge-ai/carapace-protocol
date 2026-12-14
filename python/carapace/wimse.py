@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from .delegation import CapabilityEscalation, validate_capability_subset
 from .enforce import _extract_capability_ids
-from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
+from .receipt_protocol import HEX128, HEX64, content_hash, identifier_defect, json_snapshot
 
 DOMAIN = "carapace.delegation-chain.v1"
 PAYLOAD_TYPE = "DelegationChainV1"
@@ -48,9 +48,11 @@ _HOP_FIELDS = (
     "parent_content_hash",
     "audience",
 )
-_ISO_TZ = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z"
+_RFC3339 = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?"
+    r"(?:Z|([+-])([0-9]{2}):([0-9]{2}))\Z"
 )
+_OWNER_KEY = re.compile(r"[0-9a-fA-F]{64}\Z")
 _SAFE_INT = 2**53 - 1
 _ROLE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z")
 _SCOPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/*-]{0,127}\Z")
@@ -67,12 +69,43 @@ class ChainVerifyResult:
     chain: dict[str, Any] | None = None
     human_principal: str | None = None
     workload_id: str | None = None
+    card_bound: bool = False
+
+
+def parse_rfc3339(value: Any) -> datetime | None:
+    """Strict RFC 3339 date-time with a mandatory offset, or None.
+
+    Calendar-invalid dates (2027-02-30), hour 24, leap seconds, and offsets
+    outside 00:00-23:59 are rejected rather than rolled over. Fractions are
+    truncated to microseconds.
+    """
+    if not isinstance(value, str):
+        return None
+    match = _RFC3339.fullmatch(value)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    fraction = match.group(7) or ""
+    microsecond = int((fraction + "000000")[:6])
+    offset = timedelta(0)
+    if match.group(8) is not None:
+        offset_hours, offset_minutes = int(match.group(9)), int(match.group(10))
+        if offset_hours > 23 or offset_minutes > 59:
+            return None
+        offset = timedelta(hours=offset_hours, minutes=offset_minutes)
+        if match.group(8) == "-":
+            offset = -offset
+    try:
+        return datetime(year, month, day, hour, minute, second, microsecond, tzinfo=timezone(offset))
+    except ValueError:
+        return None
 
 
 def _text(value: Any, field: str, limit: int) -> str:
-    if not isinstance(value, str) or value != value.strip() or not value or len(value) > limit:
+    defect = identifier_defect(value, limit)
+    if defect == "shape":
         raise WimseValidationError(f"{field} must be a non-empty string of at most {limit} characters")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+    if defect == "control":
         raise WimseValidationError(f"{field} must not contain control characters")
     return value
 
@@ -86,16 +119,16 @@ def _absolute_uri(value: Any, field: str) -> str:
 
 
 def _iso_timestamp(value: Any, field: str) -> str:
-    if not isinstance(value, str) or _ISO_TZ.fullmatch(value) is None:
-        raise WimseValidationError(f"{field} must be an ISO-8601 timestamp with timezone")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise WimseValidationError(f"{field} must include timezone")
+    if parse_rfc3339(value) is None:
+        raise WimseValidationError(f"{field} must be an RFC 3339 timestamp with timezone")
     return value
 
 
-def _parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _parse_time(value: Any, field: str = "timestamp") -> datetime:
+    parsed = parse_rfc3339(value)
+    if parsed is None:
+        raise WimseValidationError(f"{field} must be an RFC 3339 timestamp with timezone")
+    return parsed
 
 
 def _scopes(value: Any, field: str) -> list[str]:
@@ -303,14 +336,23 @@ def intersection_allows(
 def verify_delegation_chain_envelope(
     envelope: Mapping[str, Any],
     *,
-    public_key_hex: str | None = None,
+    public_key_hex: str,
     agent_card: Mapping[str, Any] | None = None,
     required_scopes: Sequence[str] | None = None,
     now: datetime | None = None,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_ttl_minutes: int = DEFAULT_MAX_TTL_MINUTES,
 ) -> ChainVerifyResult:
-    """Verify a sibling DelegationChainV1 envelope. Fail-closed on first miss."""
+    """Verify a sibling DelegationChainV1 envelope. Fail-closed on first miss.
+
+    ``public_key_hex`` pins the human signer; an envelope verifies only under
+    a key the caller already trusts. When ``agent_card`` is given, the card's
+    id and owner key must both bind the leaf hop. Without a card the result
+    covers signature, expiry and attenuation only: ``card_bound`` is False and
+    ``required_scopes`` is refused.
+    """
+    if not isinstance(public_key_hex, str) or _OWNER_KEY.fullmatch(public_key_hex) is None:
+        return ChainVerifyResult(False, "pinned public key is required")
     # One copy: the key that is pinned, hashed, and verified is the same string.
     envelope = json_snapshot(envelope)
     if not isinstance(envelope, Mapping) or set(envelope) != _ENVELOPE_FIELDS:
@@ -329,7 +371,7 @@ def verify_delegation_chain_envelope(
         return ChainVerifyResult(False, "malformed envelope")
     if not isinstance(digest, str) or HEX64.fullmatch(digest) is None:
         return ChainVerifyResult(False, "malformed envelope")
-    if public_key_hex is not None and public_key_hex.lower() != public_key:
+    if public_key_hex.lower() != public_key:
         return ChainVerifyResult(False, "public key mismatch")
 
     try:
@@ -396,23 +438,9 @@ def verify_delegation_chain_envelope(
         return ChainVerifyResult(False, "hop 0 expiry exceeds human delegation expiry")
 
     if agent_card is not None:
-        card_id = agent_card.get("id") if isinstance(agent_card, Mapping) else getattr(agent_card, "id", None)
-        workload = payload["workload_id"]
-        last_hop = hops[-1]
-        aliases = {workload, last_hop["wimse_id"]}
-        if last_hop["card_id"] is not None:
-            aliases.add(last_hop["card_id"])
-        if card_id not in aliases and workload != card_id:
-            return ChainVerifyResult(False, "workload_id does not bind the agent card")
-        owner = agent_card.get("owner") if isinstance(agent_card, Mapping) else None
-        owner_key = owner.get("public_key") if isinstance(owner, dict) else None
-        if (
-            isinstance(owner_key, str)
-            and last_hop["card_id"] is not None
-            and last_hop["card_id"] == card_id
-            and owner_key.lower() != last_hop["public_key"]
-        ):
-            return ChainVerifyResult(False, "hop public_key does not match agent card owner key")
+        reason = _card_binding_failure(agent_card, payload)
+        if reason is not None:
+            return ChainVerifyResult(False, reason)
 
     if required_scopes:
         if agent_card is None:
@@ -432,7 +460,38 @@ def verify_delegation_chain_envelope(
         chain=payload,
         human_principal=payload["human_principal"],
         workload_id=payload["workload_id"],
+        card_bound=agent_card is not None,
     )
+
+
+def leaf_aliases(payload: Mapping[str, Any]) -> list[str]:
+    """Identifiers an agent card may use to bind the leaf hop of a parsed chain."""
+    last_hop = payload["hops"][-1]
+    aliases = [payload["workload_id"], last_hop["wimse_id"]]
+    if last_hop["card_id"] is not None:
+        aliases.append(last_hop["card_id"])
+    return aliases
+
+
+def _card_binding_failure(agent_card: Any, payload: Mapping[str, Any]) -> str | None:
+    """Every check runs whenever a card is presented; a missing field fails."""
+    if not isinstance(agent_card, Mapping):
+        return "agent card must be a JSON object"
+    card_id = agent_card.get("id")
+    if not isinstance(card_id, str) or not card_id:
+        return "agent card id is required to bind the chain"
+    owner = agent_card.get("owner")
+    owner_key = owner.get("public_key") if isinstance(owner, Mapping) else None
+    if not isinstance(owner_key, str) or _OWNER_KEY.fullmatch(owner_key) is None:
+        return "agent card owner public_key is required to bind the chain"
+    last_hop = payload["hops"][-1]
+    if last_hop["card_id"] is not None and last_hop["card_id"] != card_id:
+        return "leaf hop card_id does not match the agent card"
+    if card_id not in leaf_aliases(payload):
+        return "workload_id does not bind the agent card"
+    if owner_key.lower() != last_hop["public_key"]:
+        return "hop public_key does not match agent card owner key"
+    return None
 
 
 def build_hop(

@@ -1,5 +1,5 @@
 /** Version 2 receipts: authenticated envelope, not proof that an action occurred. */
-import { DOMAIN, FIELDS, contentHash, receiptPayload } from './receipt-protocol';
+import { DOMAIN, FIELDS, contentHash, identifierDefect, receiptPayload } from './receipt-protocol';
 
 export interface ReceiptPayload {
   receipt_version?: '1' | '2';
@@ -35,6 +35,7 @@ export async function createReceipt(
   toolId: string, args: unknown, result: unknown = null, options: CreateReceiptOptions = {},
 ): Promise<ReceiptV2Payload> {
   const { agentId = null, status = 'ok', keyPair, toolVersion = null, authorizationId = null } = options;
+  if (agentId !== null && identifierDefect(agentId, 512) !== null) throw new Error('Invalid agent_id');
   const receipt: ReceiptV2Payload = {
     receipt_version: '2', domain: DOMAIN, receipt_id: crypto.randomUUID(), issued_at: new Date().toISOString(),
     tool_id: toolId, tool_version: toolVersion, agent_id: agentId, authorization_id: authorizationId,

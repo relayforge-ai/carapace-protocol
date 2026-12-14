@@ -2,7 +2,7 @@
 
 All notable changes to the Carapace Protocol are documented here.
 
-## [0.6.1-dev] — unreleased (WO-CA-003)
+## [0.6.1] — 2026-12-14
 
 ### Added
 - **WIMSE-AIMS DelegationChainV1** — sibling v2 envelope
@@ -28,10 +28,77 @@ All notable changes to the Carapace Protocol are documented here.
   what the signature check verifies. A non-string hop `card_id` fails
   closed.
 
+### Security
+- **WIMSE card binding fails closed.** The check that the leaf hop's
+  `public_key` equals the agent card's owner key ran only when the optional
+  hop `card_id` was set and equal to the card id, so a chain bound to the card
+  through `workload_id` or the leaf `wimse_id` was accepted for any leaf key
+  (reported on #23). Whenever a card is presented, the verifier now requires a
+  non-empty card `id`, a 64-hex `owner.public_key`, a leaf `card_id` that is
+  either null or the card id, a card id among `workload_id` / leaf `wimse_id`
+  / leaf `card_id`, and an owner key equal to the leaf key. TypeScript also
+  skipped the workload binding when the card had no `id`. Without a card a
+  chain verifies for signature, expiry and attenuation only, reports
+  `card_bound: false`, and cannot satisfy `required_scopes`. Python and
+  TypeScript behave the same.
+- **Offline chains must bind a pinned card.** `verify_offline` / `verifyOffline`
+  looked up the pinned card by `workload_id` only and verified the chain with
+  no card binding when that lookup missed. The leaf is now resolved by
+  `workload_id`, leaf `wimse_id`, and leaf `card_id`; at least one pinned card
+  must match and every match must bind. Revocation also covers hop `wimse_id`s.
+  A revocation entry may be any hop identifier. The previous
+  `[A-Za-z0-9_.:/-]` set could not name a percent-encoded, userinfo, or
+  query-bearing WIMSE id, so that hop could not be revoked.
+  Hop ids and revocation entries share one rule in both SDKs: no C0, DEL, C1,
+  or lone-surrogate characters, and no leading or trailing whitespace from an
+  explicit set. Python `strip()` and JS `trim()` had disagreed on U+0085,
+  U+001C-U+001F, and U+FEFF, so one SDK loaded bundles the other rejected.
+- **Every id checked against `revoked_card_ids` can be revoked.** Receipt
+  `agent_id` was only checked for "non-empty, at most 512", and attestation
+  `issuer_card_id` used the old `strip()` / `trim()` and C0/DEL check. A
+  signed receipt or attestation whose id held a C1 character, U+0085, or an
+  edge U+FEFF verified offline but could not be put on the revocation list.
+  Python also issued an attestation with `issuer_card_id` `"\ufeffissuer"`
+  that TypeScript rejected. Receipt `agent_id`, attestation text fields
+  (`issuer_card_id`, `subject_model`), chain `workload_id`, hop ids, and
+  revocation entries now share one predicate (`identifier_defect` /
+  `identifierDefect`), at issue and at verify time, with the same error
+  messages in both SDKs. A test pins the invariant: a credential accepts an id
+  exactly when the revocation list does.
+- **Signer pins are required.** `verify_delegation_chain_envelope` /
+  `verifyDelegationChainEnvelope` and `verify_offline_trust_bundle` /
+  `verifyOfflineTrustBundle` accepted any self-signed envelope when the
+  optional pin was omitted. `public_key_hex` / `publicKeyHex` is now required.
+- **Strict RFC 3339 timestamps.** TypeScript accepted calendar-invalid dates
+  such as `2027-02-30` (rolled over to March 2) and `24:00` in trust bundles,
+  and did not check bundle timestamps for parseability. Python raised a bare
+  `ValueError` from the verifiers on the same input instead of failing closed,
+  and accepted a `+05:60` offset. Both languages now share one strict parser:
+  four-digit year from 0001, real calendar day, hour 00-23, minute and second
+  00-59, offset `Z` or `±00:00`-`±23:59`, ASCII digits only.
+
+### Fixed
+- **Release workflow.** Publishing now runs only on the release tag, so the
+  provenance statement attests the commit that was built (the v0.6.0 npm
+  dispatch ran on `main` and attested `main`'s commit for a tarball built from
+  the tag). The npm job checks `name`, `version`, `private`,
+  `repository.url` and `publishConfig` before publishing, skips a version that
+  is already live, and fails unless the version becomes visible on npm with a
+  provenance attestation. The PyPI job sets `skip-existing` so a rerun after a
+  partial release does not fail.
+
+### Changed
+- Package version bumped to **0.6.1** on PyPI (`python/pyproject.toml`, root
+  `pyproject.toml`, and `__version__`) and npm (`typescript/package.json`).
+
 ### Compatibility
-- Package versions remain **0.6.0** (no PyPI/npm publish, no release tag).
-- 0.5.1 v2 receipts and EvalAttestationV1 unchanged. Unknown receipt fields
-  such as `delegation_chain` still fail closed.
+- 0.5.1 v2 receipts and EvalAttestationV1 keep the same wire format. Unknown
+  receipt fields such as `delegation_chain` still fail closed. A receipt
+  `agent_id` or attestation `issuer_card_id` / `subject_model` with a control
+  character or leading/trailing whitespace from the shared set is now
+  rejected.
+- Callers of the 0.6.1 chain and bundle verifiers must pass the signer pin.
+  Offline delegation chains need a pinned card for the leaf agent.
 
 ## [0.6.0] — 2026-12-13
 

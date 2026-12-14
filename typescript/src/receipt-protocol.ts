@@ -6,6 +6,36 @@ export const FIELDS = [
   'tool_version', 'agent_id', 'authorization_id', 'args_hash', 'result_hash',
   'status', 'public_key',
 ] as const;
+// Union of what Python str.strip() and JS String.prototype.trim() remove. Spelled
+// out so both SDKs accept and reject exactly the same identifiers.
+const EDGE_SPACE = new Set(
+  '\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005' +
+    '\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff',
+);
+
+/**
+ * 'shape' or 'control' when `value` is not an identifier string, else null.
+ * The one rule for every id verifyOffline compares to a revocation list
+ * (receipt agent_id, attestation issuer_card_id, chain workload/hop ids) and
+ * for the revocation entries themselves, so every id a credential can carry
+ * can also be revoked. Control means C0, DEL, C1, or a lone UTF-16 surrogate.
+ */
+export function identifierDefect(value: unknown, limit: number): 'shape' | 'control' | null {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    Array.from(value).length > limit ||
+    EDGE_SPACE.has(value[0]) ||
+    EDGE_SPACE.has(value[value.length - 1])
+  ) {
+    return 'shape';
+  }
+  for (const char of value) {
+    const point = char.codePointAt(0)!;
+    if (point < 32 || (point >= 127 && point <= 159) || (point >= 0xd800 && point <= 0xdfff)) return 'control';
+  }
+  return null;
+}
 
 function jsonValue(value: unknown): void {
   if (value === null || typeof value === 'boolean') return;
@@ -69,10 +99,11 @@ export function receiptPayload(receipt: Record<string, unknown>): Record<string,
     const value = receipt[field];
     if (typeof value !== 'string' || !value || Array.from(value).length > 512) throw new Error(`Invalid ${field}`);
   }
-  for (const field of ['agent_id', 'tool_version', 'authorization_id']) {
+  for (const field of ['tool_version', 'authorization_id']) {
     const value = receipt[field];
     if (value !== null && (typeof value !== 'string' || !value || Array.from(value).length > 512)) throw new Error(`Invalid ${field}`);
   }
+  if (receipt.agent_id !== null && identifierDefect(receipt.agent_id, 512) !== null) throw new Error('Invalid agent_id');
   timestampMillis(receipt.issued_at);
   if (receipt.status !== 'ok' && receipt.status !== 'error') throw new Error('Invalid status');
   for (const field of ['args_hash', 'call_hash', 'result_hash', 'public_key']) {

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
-from .receipt_protocol import DOMAIN, FIELDS, content_hash, validate_receipt
+from .receipt_protocol import DOMAIN, FIELDS, content_hash, identifier_defect, validate_receipt
 
 
 def create_receipt(
@@ -24,6 +24,8 @@ def create_receipt(
     An embedded signing key establishes integrity, not trusted agent identity.
     ARIA binds signed v2 receipts to the agent's current registered key.
     """
+    if agent_id is not None and identifier_defect(agent_id, 512) is not None:
+        raise ValueError("Invalid agent_id")
     receipt = {
         "receipt_version": "2", "domain": DOMAIN,
         "receipt_id": str(uuid4()), "issued_at": datetime.now(timezone.utc).isoformat(),

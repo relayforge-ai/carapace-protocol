@@ -134,4 +134,4 @@ from carapace.trust_bundle import (
     verify_offline_trust_bundle,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"

@@ -156,7 +156,7 @@ export {
   type EvalAttestationV1,
 } from './attestation';
 
-// v0.6.1-dev — WIMSE human-delegation chain + offline trust bundles.
+// v0.6.1 — WIMSE human-delegation chain + offline trust bundles.
 export {
   DEFAULT_MAX_DEPTH,
   DEFAULT_MAX_TTL_MINUTES,
