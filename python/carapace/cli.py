@@ -181,19 +181,20 @@ def bundle_create_command(
     return 0
 
 
-def verify_offline_command(document_path: Path, bundle_path: Path) -> int:
+def verify_offline_command(document_path: Path, bundle_path: Path, bundle_pubkey_path: Path) -> int:
     try:
         document = _read_json(document_path)
         bundle = _read_json(bundle_path)
         if not isinstance(document, dict) or not isinstance(bundle, dict):
             return _fail("document and bundle must be JSON objects")
+        bundle_key = load_public_key(bundle_pubkey_path)
     except ValueError as exc:
         return _fail(str(exc))
     # Explicitly verify the bundle first so CLI failures name the cause.
-    bundle_check = verify_offline_trust_bundle(bundle)
+    bundle_check = verify_offline_trust_bundle(bundle, public_key_hex=bundle_key)
     if not bundle_check.ok:
         return _fail(f"bundle verification failed: {bundle_check.reason}")
-    result = verify_offline(document, bundle)
+    result = verify_offline(document, bundle, trusted_bundle_keys=[bundle_key])
     if not result.ok:
         return _fail(f"offline verification failed: {result.reason}")
     print(f"verified offline ({result.kind})")
@@ -245,6 +246,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     offline.add_argument("document", type=Path, help="Receipt, attestation, or chain JSON")
     offline.add_argument("--bundle", required=True, type=Path, help="Signed trust bundle JSON")
+    offline.add_argument(
+        "--bundle-pubkey",
+        required=True,
+        type=Path,
+        help="Pinned Ed25519 public key of the bundle issuer",
+    )
     return parser
 
 
@@ -265,5 +272,5 @@ def main(argv: list[str] | None = None) -> int:
             issuer_keys=args.issuer_key,
         )
     if args.command == "verify-offline":
-        return verify_offline_command(args.document, args.bundle)
+        return verify_offline_command(args.document, args.bundle, args.bundle_pubkey)
     return _fail(f"unknown command: {args.command}")

@@ -18,9 +18,9 @@ from .attestation import PAYLOAD_TYPE as ATTESTATION_PAYLOAD
 from .attestation import verify_eval
 from .receipt import verify_receipt
 from .receipt_protocol import DOMAIN as RECEIPT_DOMAIN
-from .receipt_protocol import HEX128, HEX64, content_hash
+from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
 from .wimse import DOMAIN as WIMSE_DOMAIN
-from .wimse import verify_delegation_chain_envelope
+from .wimse import MAX_CLOCK_SKEW_SECONDS, verify_delegation_chain_envelope
 
 DOMAIN = "carapace.offline-trust-bundle.v1"
 PAYLOAD_TYPE = "OfflineTrustBundleV1"
@@ -232,6 +232,7 @@ def verify_offline_trust_bundle(
     now: datetime | None = None,
 ) -> OfflineVerifyResult:
     """Verify bundle signature and validity window. No network I/O."""
+    envelope = json_snapshot(envelope)
     if not isinstance(envelope, Mapping) or set(envelope) != _ENVELOPE_FIELDS:
         return OfflineVerifyResult(False, "malformed envelope", kind="bundle")
     if envelope.get("envelope_version") != ENVELOPE_VERSION or envelope.get("domain") != DOMAIN:
@@ -273,6 +274,8 @@ def verify_offline_trust_bundle(
         return OfflineVerifyResult(False, "invalid signature", kind="bundle")
 
     clock = now or datetime.now(timezone.utc)
+    if clock + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS) < _parse_time(payload["issued_at"]):
+        return OfflineVerifyResult(False, "trust bundle not yet valid", kind="bundle")
     if clock >= _parse_time(payload["valid_until"]):
         return OfflineVerifyResult(False, "trust bundle expired", kind="bundle")
     return OfflineVerifyResult(True, kind="bundle", revocation_checked=True)
@@ -286,14 +289,27 @@ def verify_offline(
     document: Mapping[str, Any],
     bundle: Mapping[str, Any],
     *,
+    trusted_bundle_keys: Sequence[str],
     now: datetime | None = None,
 ) -> OfflineVerifyResult:
     """Verify a receipt, eval attestation, or WIMSE chain against a trust bundle.
 
-    Performs zero network calls. Rejects expired bundles, revoked ids, and
-    one-bit-tampered bundles/documents.
+    ``trusted_bundle_keys`` pins the hex Ed25519 keys allowed to sign the
+    bundle. A bundle lists its own signer as trusted, so without this pin any
+    self-made bundle would verify. Performs zero network calls. Rejects
+    expired bundles, revoked ids, and one-bit-tampered bundles/documents.
     """
-    bundle_result = verify_offline_trust_bundle(bundle, now=now)
+    if isinstance(trusted_bundle_keys, (str, bytes)) or not isinstance(trusted_bundle_keys, Sequence):
+        raise TypeError("trusted_bundle_keys must be a sequence of hex public keys")
+    # Freeze first. A mapping can return the pinned key on one read and the
+    # attacker's key on the next; the signature would then verify the attacker.
+    bundle = json_snapshot(bundle)
+    document = json_snapshot(document)
+    pinned = {key.lower() for key in trusted_bundle_keys if isinstance(key, str)}
+    signer = bundle.get("public_key") if isinstance(bundle, Mapping) else None
+    if not isinstance(signer, str) or signer.lower() not in pinned:
+        return OfflineVerifyResult(False, "bundle signer is not a pinned trust anchor", kind="bundle")
+    bundle_result = verify_offline_trust_bundle(bundle, public_key_hex=signer.lower(), now=now)
     if not bundle_result.ok:
         return OfflineVerifyResult(False, bundle_result.reason, kind="bundle", network_used=False)
 
@@ -381,7 +397,15 @@ def verify_offline(
     if domain == WIMSE_DOMAIN or document.get("payload_type") == "DelegationChainV1":
         chain_payload = document.get("payload")
         workload = chain_payload.get("workload_id") if isinstance(chain_payload, Mapping) else None
-        if isinstance(workload, str) and workload in revoked_cards:
+        hops = chain_payload.get("hops") if isinstance(chain_payload, Mapping) else None
+        hop_cards = {
+            card_id
+            for hop in (hops if isinstance(hops, list) else [])
+            if isinstance(hop, Mapping)
+            for card_id in (hop.get("card_id"),)
+            if isinstance(card_id, str)
+        }
+        if (isinstance(workload, str) and workload in revoked_cards) or hop_cards & revoked_cards:
             return OfflineVerifyResult(
                 False, "revoked card", kind="delegation_chain", revocation_checked=True
             )

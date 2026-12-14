@@ -14,6 +14,22 @@ const {
 } = require('../dist/trust-bundle.js');
 const { createReceipt, verifyReceipt } = require('../dist/receipt.js');
 const sdk = require('../dist/index.js');
+const dns = require('node:dns');
+const net = require('node:net');
+
+async function withNetworkTrapped(run) {
+  const calls = [];
+  const saved = [globalThis.fetch, net.Socket.prototype.connect, dns.lookup];
+  globalThis.fetch = (...args) => { calls.push('fetch'); throw new Error('network during offline verify'); };
+  net.Socket.prototype.connect = function () { calls.push('connect'); throw new Error('network during offline verify'); };
+  dns.lookup = () => { calls.push('dns'); throw new Error('network during offline verify'); };
+  try {
+    return await run();
+  } finally {
+    [globalThis.fetch, net.Socket.prototype.connect, dns.lookup] = saved;
+    assert.deepEqual(calls, []);
+  }
+}
 
 async function keyPair() {
   return crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
@@ -129,10 +145,9 @@ test('offline verification rejects revoked card and expired bundle', async () =>
     keyPair: issuer,
     validHours: 24,
   });
-  const ok = await verifyOffline(receipt, bundle);
+  const ok = await withNetworkTrapped(() => verifyOffline(receipt, bundle, { trustedBundleKeys: [issuerPub] }));
   assert.equal(ok.ok, true);
   assert.equal(ok.kind, 'receipt');
-  assert.equal(ok.network_used, false);
 
   const revoked = await createOfflineTrustBundle({
     issuerPublicKeys: [issuerPub],
@@ -141,7 +156,7 @@ test('offline verification rejects revoked card and expired bundle', async () =>
     keyPair: issuer,
     validHours: 24,
   });
-  const denied = await verifyOffline(receipt, revoked);
+  const denied = await verifyOffline(receipt, revoked, { trustedBundleKeys: [issuerPub] });
   assert.equal(denied.ok, false);
   assert.equal(denied.reason, 'revoked card');
 
@@ -155,4 +170,127 @@ test('offline verification rejects revoked card and expired bundle', async () =>
   const expiredCheck = await verifyOfflineTrustBundle(expired);
   assert.equal(expiredCheck.ok, false);
   assert.equal(expiredCheck.reason, 'trust bundle expired');
+});
+
+test('network trap fails when verification touches the network', async () => {
+  await assert.rejects(withNetworkTrapped(() => fetch('http://127.0.0.1:9/')));
+});
+
+test('chain with future issued_at is not yet valid', async () => {
+  const human = await keyPair();
+  const agent = await keyPair();
+  const agentPub = hexOf(await crypto.subtle.exportKey('raw', agent.publicKey));
+  const card = { id: 'agent-caller', capabilities: [{ id: 'carapace:read:plc' }], owner: { public_key: agentPub } };
+  const start = Date.now() + 30 * 24 * 3_600_000;
+  const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const chain = await chainFor(human, agent, {
+    granted: ['carapace:read:plc'],
+    issued_at: iso(start),
+    expires_at: iso(start + 60 * 60_000),
+  });
+  const early = await verifyDelegationChainEnvelope(chain, { agentCard: card, requiredScopes: ['carapace:read:plc'] });
+  assert.equal(early.ok, false);
+  assert.equal(early.reason, 'human delegation not yet valid');
+  const onTime = await verifyDelegationChainEnvelope(chain, {
+    agentCard: card,
+    requiredScopes: ['carapace:read:plc'],
+    now: new Date(start + 60_000),
+  });
+  assert.equal(onTime.ok, true);
+});
+
+test('self-signed rogue bundle is rejected without a pinned trust anchor', async () => {
+  const issuer = await keyPair();
+  const rogue = await keyPair();
+  const issuerPub = hexOf(await crypto.subtle.exportKey('raw', issuer.publicKey));
+  const roguePub = hexOf(await crypto.subtle.exportKey('raw', rogue.publicKey));
+  const bundle = await createOfflineTrustBundle({ issuerPublicKeys: [roguePub], pinnedCards: [], keyPair: rogue });
+  const receipt = await createReceipt('plc.write', {}, { ok: 1 }, { agentId: 'x', keyPair: rogue });
+  const result = await verifyOffline(receipt, bundle, { trustedBundleKeys: [issuerPub] });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'bundle signer is not a pinned trust anchor');
+  assert.equal((await verifyOffline(receipt, bundle, { trustedBundleKeys: [roguePub] })).ok, true);
+  await assert.rejects(verifyOffline(receipt, bundle));
+});
+
+test('bundle with future issued_at is not yet valid', async () => {
+  const issuer = await keyPair();
+  const issuerPub = hexOf(await crypto.subtle.exportKey('raw', issuer.publicKey));
+  const bundle = await createOfflineTrustBundle({
+    issuerPublicKeys: [issuerPub],
+    pinnedCards: [],
+    keyPair: issuer,
+    validHours: 1,
+    issuedAt: future(60 * 24 * 30),
+  });
+  const result = await verifyOfflineTrustBundle(bundle);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'trust bundle not yet valid');
+});
+
+test('revoked intermediate hop card rejects the chain offline', async () => {
+  const human = await keyPair();
+  const orchestrator = await keyPair();
+  const leaf = await keyPair();
+  const humanPub = hexOf(await crypto.subtle.exportKey('raw', human.publicKey));
+  const expires = future(30);
+  const hop0 = await buildHop({
+    index: 0,
+    wimse_id: 'spiffe://plant/agent/orchestrator',
+    card_id: 'revoked-orchestrator',
+    public_key: hexOf(await crypto.subtle.exportKey('raw', orchestrator.publicKey)),
+    scopes: ['carapace:read:plc'],
+    expires_at: expires,
+  });
+  const hop1 = await buildHop({
+    index: 1,
+    wimse_id: 'spiffe://plant/agent/leaf',
+    card_id: 'agent-leaf',
+    public_key: hexOf(await crypto.subtle.exportKey('raw', leaf.publicKey)),
+    scopes: ['carapace:read:plc'],
+    expires_at: expires,
+    parent: hop0,
+  });
+  const chain = await createDelegationChain({
+    human_principal: 'spiffe://plant/user/alice',
+    authority_role: 'plant_operator',
+    granted_scopes: ['carapace:read:plc'],
+    workload_id: 'agent-leaf',
+    hops: [hop0, hop1],
+    keyPair: human,
+    expires_at: expires,
+  });
+  const clean = await createOfflineTrustBundle({ issuerPublicKeys: [humanPub], pinnedCards: [], keyPair: human });
+  assert.equal((await verifyOffline(chain, clean, { trustedBundleKeys: [humanPub] })).ok, true);
+  const revoked = await createOfflineTrustBundle({
+    issuerPublicKeys: [humanPub],
+    pinnedCards: [],
+    revokedCardIds: ['revoked-orchestrator'],
+    keyPair: human,
+  });
+  const result = await verifyOffline(chain, revoked, { trustedBundleKeys: [humanPub] });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'revoked card');
+});
+
+test('bundle pin is the key that verifies, not a different later read', async () => {
+  const issuer = await keyPair();
+  const rogue = await keyPair();
+  const issuerPub = hexOf(await crypto.subtle.exportKey('raw', issuer.publicKey));
+  const roguePub = hexOf(await crypto.subtle.exportKey('raw', rogue.publicKey));
+  const bundle = await createOfflineTrustBundle({ issuerPublicKeys: [roguePub], pinnedCards: [], keyPair: rogue });
+  const receipt = await createReceipt('plc.write', {}, { ok: 1 }, { agentId: 'x', keyPair: rogue });
+  let reads = 0;
+  const flipping = new Proxy(bundle, {
+    get(target, prop, receiver) {
+      if (prop === 'public_key') {
+        reads += 1;
+        return reads === 1 ? issuerPub : roguePub;
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const result = await verifyOffline(receipt, flipping, { trustedBundleKeys: [issuerPub] });
+  assert.equal(result.ok, false);
+  assert.ok(reads >= 1);
 });

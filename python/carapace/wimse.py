@@ -17,13 +17,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from .delegation import CapabilityEscalation, validate_capability_subset
 from .enforce import _extract_capability_ids
-from .receipt_protocol import HEX128, HEX64, content_hash
+from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
 
 DOMAIN = "carapace.delegation-chain.v1"
 PAYLOAD_TYPE = "DelegationChainV1"
 ENVELOPE_VERSION = "2"
 DEFAULT_MAX_TTL_MINUTES = 60
 DEFAULT_MAX_DEPTH = 5
+MAX_CLOCK_SKEW_SECONDS = 60
 
 _SIGNED_FIELDS = ("envelope_version", "domain", "payload_type", "payload", "public_key")
 _ENVELOPE_FIELDS = set(_SIGNED_FIELDS) | {"content_hash", "signature"}
@@ -310,6 +311,8 @@ def verify_delegation_chain_envelope(
     max_ttl_minutes: int = DEFAULT_MAX_TTL_MINUTES,
 ) -> ChainVerifyResult:
     """Verify a sibling DelegationChainV1 envelope. Fail-closed on first miss."""
+    # One copy: the key that is pinned, hashed, and verified is the same string.
+    envelope = json_snapshot(envelope)
     if not isinstance(envelope, Mapping) or set(envelope) != _ENVELOPE_FIELDS:
         return ChainVerifyResult(False, "malformed envelope")
     if envelope.get("envelope_version") != ENVELOPE_VERSION or envelope.get("domain") != DOMAIN:
@@ -349,6 +352,10 @@ def verify_delegation_chain_envelope(
 
     clock = now or datetime.now(timezone.utc)
     chain_expires = _parse_time(payload["expires_at"])
+    # Without this, a chain pre-minted with a future issued_at stays usable from
+    # now until expires_at, bypassing the TTL cap.
+    if clock + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS) < _parse_time(payload["issued_at"]):
+        return ChainVerifyResult(False, "human delegation not yet valid")
     if clock >= chain_expires:
         return ChainVerifyResult(False, "human delegation expired")
     span = chain_expires - _parse_time(payload["issued_at"])

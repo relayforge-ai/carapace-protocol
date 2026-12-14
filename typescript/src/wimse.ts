@@ -2,7 +2,7 @@
  * WIMSE-AIMS DelegationChainV1 (RFC 0002) with human-principal binding.
  * Sibling v2 envelope — does not modify carapace.tool-receipt.v2.
  */
-import { contentHash } from './receipt-protocol';
+import { contentHash, jsonSnapshot } from './receipt-protocol';
 import { extractCapabilityIds } from './enforce';
 import { validateCapabilitySubset, CapabilityEscalation } from './delegation';
 
@@ -10,6 +10,7 @@ export const WIMSE_CHAIN_DOMAIN = 'carapace.delegation-chain.v1';
 export const WIMSE_CHAIN_PAYLOAD_TYPE = 'DelegationChainV1';
 export const DEFAULT_MAX_TTL_MINUTES = 60;
 export const DEFAULT_MAX_DEPTH = 5;
+export const MAX_CLOCK_SKEW_SECONDS = 60;
 
 const PAYLOAD_FIELDS = [
   'principal_wimse_id',
@@ -372,6 +373,8 @@ export async function verifyDelegationChainEnvelope(
     maxTtlMinutes?: number;
   } = {},
 ): Promise<ChainVerifyResult> {
+  // One copy: the key that is pinned, hashed, and verified is the same string.
+  envelope = jsonSnapshot(envelope);
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) || !exactKeys(envelope, ENVELOPE_FIELDS)) {
     return { ok: false, reason: 'malformed envelope' };
   }
@@ -383,7 +386,7 @@ export async function verifyDelegationChainEnvelope(
   if (typeof record.public_key !== 'string' || !HASH.test(record.public_key)) return { ok: false, reason: 'malformed envelope' };
   if (typeof record.signature !== 'string' || !SIG.test(record.signature)) return { ok: false, reason: 'malformed envelope' };
   if (typeof record.content_hash !== 'string' || !HASH.test(record.content_hash)) return { ok: false, reason: 'malformed envelope' };
-  if (opts.publicKeyHex && opts.publicKeyHex.toLowerCase() !== record.public_key) {
+  if (opts.publicKeyHex != null && opts.publicKeyHex.toLowerCase() !== record.public_key) {
     return { ok: false, reason: 'public key mismatch' };
   }
 
@@ -420,6 +423,11 @@ export async function verifyDelegationChainEnvelope(
   const clock = opts.now ?? new Date();
   const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxTtl = opts.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES;
+  // Without this, a chain pre-minted with a future issued_at stays usable from
+  // now until expires_at, bypassing the TTL cap.
+  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < Date.parse(payload.issued_at)) {
+    return { ok: false, reason: 'human delegation not yet valid' };
+  }
   if (clock.getTime() >= Date.parse(payload.expires_at)) {
     return { ok: false, reason: 'human delegation expired' };
   }
