@@ -225,6 +225,19 @@ def _validate_scopes(required_scopes: Sequence[str]) -> tuple[str, ...]:
     return tuple(scopes)
 
 
+def _validate_human_keys(keys: Sequence[str] | None) -> frozenset[str]:
+    if keys is None:
+        return frozenset()
+    if isinstance(keys, (str, bytes)) or not isinstance(keys, Sequence):
+        raise TypeError("trusted_human_keys must be a sequence of hex public keys")
+    cleaned: set[str] = set()
+    for key in keys:
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+            raise ValueError("trusted_human_keys entries must be 64 hex characters")
+        cleaned.add(key.lower())
+    return frozenset(cleaned)
+
+
 def _coerce_card(value: Any) -> Mapping[str, Any] | None:
     if value is None:
         return None
@@ -254,6 +267,7 @@ def _authorize(
     require_human_delegation: bool,
     delegation_chain: Mapping[str, Any] | None,
     max_human_ttl_minutes: int,
+    trusted_human_keys: frozenset[str],
 ) -> tuple[Mapping[str, Any], ChainVerifyResult | None]:
     if card is None:
         raise CarapaceGuardError("missing_card", "calling agent card is missing")
@@ -273,6 +287,11 @@ def _authorize(
     if require_human_delegation or delegation_chain is not None:
         if delegation_chain is None:
             raise CarapaceGuardError("delegation", "human delegation chain is required")
+        # The chain is caller-supplied; any key verifies its own signature, so the
+        # human binding only holds when the signer is pinned by the server.
+        signer = delegation_chain.get("public_key")
+        if not isinstance(signer, str) or signer.lower() not in trusted_human_keys:
+            raise CarapaceGuardError("delegation", "delegation chain signer is not a trusted human key")
         chain_result = verify_delegation_chain_envelope(
             delegation_chain,
             agent_card=card,
@@ -308,6 +327,7 @@ def carapace_guarded_tool(
     require_expiry: bool = False,
     require_human_delegation: bool = False,
     max_human_ttl_minutes: int = DEFAULT_MAX_TTL_MINUTES,
+    trusted_human_keys: Sequence[str] | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Wrap an MCP tool so only a valid agent card can run it.
 
@@ -323,8 +343,14 @@ def carapace_guarded_tool(
     ``require_expiry`` (default False) rejects immortal cards that omit
     ``expires_at``. ``require_human_delegation`` (default False) requires a
     verified WIMSE DelegationChainV1 for safety-critical tools.
+    ``trusted_human_keys`` lists the hex Ed25519 keys allowed to sign a chain;
+    it is required with ``require_human_delegation``, and a chain from any
+    other signer is rejected.
     """
     scopes = _validate_scopes(required_scopes)
+    human_keys = _validate_human_keys(trusted_human_keys)
+    if require_human_delegation and not human_keys:
+        raise ValueError("require_human_delegation needs trusted_human_keys")
     if not isinstance(signing_key, (bytes, bytearray)) or len(signing_key) != 32:
         raise ValueError("signing_key must be the 32-byte Ed25519 seed used to sign tool receipts")
     if not isinstance(max_human_ttl_minutes, int) or max_human_ttl_minutes <= 0:
@@ -365,6 +391,7 @@ def carapace_guarded_tool(
                 require_human_delegation=require_human_delegation,
                 delegation_chain=chain,
                 max_human_ttl_minutes=max_human_ttl_minutes,
+                trusted_human_keys=human_keys,
             )
             call_kwargs = dict(working)
             if accepts_card:
