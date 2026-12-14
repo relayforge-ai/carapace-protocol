@@ -13,12 +13,17 @@ All notable changes to the Carapace Protocol are documented here.
   intersection rule. Python (`carapace.wimse`) and TypeScript (`wimse.ts`).
 - **MCP guard hardening** — `@carapace_guarded_tool` gains
   `require_expiry=False` (reject immortal cards when True) and
-  `require_human_delegation=False`. Successful calls log `workload_id` and
+  `require_human_delegation=False`. Delegation chains are accepted only when
+  signed by a key in `trusted_human_keys` (required with
+  `require_human_delegation=True`). Successful calls log `workload_id` and
   `human_principal` beside the signed v2 receipt (`agent_id` /
   `authorization_id` + `last_execution_facts`).
 - **OfflineTrustBundleV1** — signed air-gap bundle of issuer public keys,
   pinned cards, and a revocation snapshot. CLI:
-  `carapace bundle-create` / `carapace verify-offline` (zero network I/O).
+  `carapace bundle-create` / `carapace verify-offline --bundle-pubkey`
+  (zero network I/O). `verify_offline` / `verifyOffline` require pinned
+  bundle signer keys; chains and bundles with a future `issued_at` are
+  rejected, and revocation covers every hop `card_id`.
 
 ### Compatibility
 - Package versions remain **0.6.0** (no PyPI/npm publish, no release tag).

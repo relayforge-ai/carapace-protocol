@@ -207,6 +207,7 @@ def test_require_human_delegation_logs_two_facts():
         verify_aria=False,
         signing_key=_seed(server),
         require_human_delegation=True,
+        trusted_human_keys=[human.public_key().public_bytes_raw().hex()],
     )
     def replace_component(tag: str) -> str:
         return tag
@@ -245,6 +246,7 @@ def test_mcp_rejects_expired_delegation_even_with_valid_card():
         verify_aria=False,
         signing_key=_seed(server),
         require_human_delegation=True,
+        trusted_human_keys=[human.public_key().public_bytes_raw().hex()],
     )
     def approve(_: str) -> str:
         return "ok"
@@ -283,6 +285,7 @@ def test_offline_verification_zero_network_and_rejects_revoked_or_expired(monkey
         private_key_bytes=_seed(issuer),
     )
     attestation = attest_eval(_manifest(), issuer)
+    issuer_hex = issuer.public_key().public_bytes_raw().hex()
 
     bundle = create_offline_trust_bundle(
         issuer_public_keys=[issuer.public_key().public_bytes_raw().hex()],
@@ -307,12 +310,12 @@ def test_offline_verification_zero_network_and_rejects_revoked_or_expired(monkey
 
     monkeypatch.setattr(socket, "socket", GuardedSocket)
 
-    ok = verify_offline(receipt, bundle)
+    ok = verify_offline(receipt, bundle, trusted_bundle_keys=[issuer_hex])
     assert ok.ok is True
     assert ok.kind == "receipt"
     assert opened["n"] == 0
 
-    ok_att = verify_offline(attestation, bundle)
+    ok_att = verify_offline(attestation, bundle, trusted_bundle_keys=[issuer_hex])
     assert ok_att.ok is True
     assert opened["n"] == 0
 
@@ -323,7 +326,7 @@ def test_offline_verification_zero_network_and_rejects_revoked_or_expired(monkey
         valid_hours=24,
         private_key=issuer,
     )
-    denied = verify_offline(receipt, revoked)
+    denied = verify_offline(receipt, revoked, trusted_bundle_keys=[issuer_hex])
     assert denied.ok is False
     assert denied.reason == "revoked card"
 
@@ -341,7 +344,7 @@ def test_offline_verification_zero_network_and_rejects_revoked_or_expired(monkey
     tampered = json.loads(json.dumps(bundle))
     flipped = "0" if tampered["signature"][0] != "0" else "1"
     tampered["signature"] = flipped + tampered["signature"][1:]
-    bad = verify_offline(receipt, tampered)
+    bad = verify_offline(receipt, tampered, trusted_bundle_keys=[issuer_hex])
     assert bad.ok is False
     assert opened["n"] == 0
 
@@ -352,6 +355,8 @@ def test_cli_bundle_create_and_verify_offline(tmp_path: Path):
     card = _card(agent, scopes=["bench:read"], expires_at=_future(120), card_id="agent-1")
     key_path = tmp_path / "issuer.key"
     key_path.write_text(issuer.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex())
+    pub_path = tmp_path / "issuer.pub"
+    pub_path.write_text(issuer.public_key().public_bytes_raw().hex())
     card_path = tmp_path / "card.json"
     card_path.write_text(json.dumps(card))
     rev_path = tmp_path / "rev.json"
@@ -384,7 +389,7 @@ def test_cli_bundle_create_and_verify_offline(tmp_path: Path):
     )
     doc = tmp_path / "receipt.json"
     doc.write_text(json.dumps(receipt))
-    assert cli_main(["verify-offline", str(doc), "--bundle", str(out)]) == 0
+    assert cli_main(["verify-offline", str(doc), "--bundle", str(out), "--bundle-pubkey", str(pub_path)]) == 0
 
     revoked_out = tmp_path / "revoked_bundle.json"
     rev_path.write_text(
@@ -408,7 +413,7 @@ def test_cli_bundle_create_and_verify_offline(tmp_path: Path):
         )
         == 0
     )
-    assert cli_main(["verify-offline", str(doc), "--bundle", str(revoked_out)]) == 1
+    assert cli_main(["verify-offline", str(doc), "--bundle", str(revoked_out), "--bundle-pubkey", str(pub_path)]) == 1
 
 
 def test_receipt_vector_still_rejects_delegation_chain_field():
@@ -420,3 +425,163 @@ def test_receipt_vector_still_rejects_delegation_chain_field():
     mutated = dict(receipt)
     mutated["delegation_chain"] = []
     assert verify_receipt(mutated, receipt["public_key"]) is False
+
+
+# ── Review regressions ────────────────────────────────────────────────────────
+
+
+def test_future_issued_chain_rejected_until_issued_at():
+    human = Ed25519PrivateKey.generate()
+    agent = Ed25519PrivateKey.generate()
+    card = _card(agent, scopes=["carapace:read:plc"], expires_at=_future(60 * 24 * 40))
+    start = datetime.now(timezone.utc) + timedelta(days=30)
+    chain = _chain(
+        human,
+        agent,
+        granted=["carapace:read:plc"],
+        issued_at=start.isoformat().replace("+00:00", "Z"),
+        expires_at=(start + timedelta(minutes=60)).isoformat().replace("+00:00", "Z"),
+    )
+    early = verify_delegation_chain_envelope(chain, agent_card=card, required_scopes=["carapace:read:plc"])
+    assert early.ok is False
+    assert early.reason == "human delegation not yet valid"
+    on_time = verify_delegation_chain_envelope(
+        chain,
+        agent_card=card,
+        required_scopes=["carapace:read:plc"],
+        now=start + timedelta(minutes=1),
+    )
+    assert on_time.ok is True
+
+
+def test_guard_rejects_chain_signed_by_untrusted_key():
+    human = Ed25519PrivateKey.generate()
+    attacker = Ed25519PrivateKey.generate()
+    caller = Ed25519PrivateKey.generate()
+    server = Ed25519PrivateKey.generate()
+    card = _card(caller, scopes=["plant:replace_component"], expires_at=_future(120))
+    forged = _chain(attacker, caller, granted=["plant:replace_component"])
+
+    @carapace_guarded_tool(
+        ["plant:replace_component"],
+        signing_key=_seed(server),
+        require_human_delegation=True,
+        trusted_human_keys=[human.public_key().public_bytes_raw().hex()],
+    )
+    def replace_component(tag: str) -> str:
+        return tag
+
+    with pytest.raises(CarapaceGuardError) as error:
+        replace_component(tag="TIC-101", agent_card=card, delegation_chain=forged)
+    assert error.value.reason == "delegation"
+    assert replace_component.last_receipt is None
+    assert replace_component.last_human_principal is None
+
+
+def test_guard_require_human_delegation_needs_trusted_keys():
+    with pytest.raises(ValueError):
+        carapace_guarded_tool(
+            ["plant:replace_component"],
+            signing_key=_seed(Ed25519PrivateKey.generate()),
+            require_human_delegation=True,
+        )
+
+
+def test_optional_chain_without_trusted_keys_is_not_attributed():
+    human = Ed25519PrivateKey.generate()
+    caller = Ed25519PrivateKey.generate()
+    card = _card(caller, scopes=["bench:read"], expires_at=_future(120))
+    chain = _chain(human, caller, granted=["bench:read"])
+
+    @carapace_guarded_tool(["bench:read"], signing_key=_seed(Ed25519PrivateKey.generate()))
+    def read() -> str:
+        return "ok"
+
+    with pytest.raises(CarapaceGuardError) as error:
+        read(agent_card=card, delegation_chain=chain)
+    assert error.value.reason == "delegation"
+    assert read.last_human_principal is None
+
+
+def test_self_signed_rogue_bundle_rejected(tmp_path: Path):
+    issuer = Ed25519PrivateKey.generate()
+    rogue = Ed25519PrivateKey.generate()
+    rogue_hex = rogue.public_key().public_bytes_raw().hex()
+    bundle = create_offline_trust_bundle(issuer_public_keys=[rogue_hex], pinned_cards=[], private_key=rogue)
+    receipt = create_receipt("plc.write", {}, {"ok": 1}, agent_id="x", private_key_bytes=_seed(rogue))
+    result = verify_offline(
+        receipt, bundle, trusted_bundle_keys=[issuer.public_key().public_bytes_raw().hex()]
+    )
+    assert result.ok is False
+    assert result.reason == "bundle signer is not a pinned trust anchor"
+    assert verify_offline(receipt, bundle, trusted_bundle_keys=[rogue_hex]).ok is True
+
+    doc = tmp_path / "receipt.json"
+    doc.write_text(json.dumps(receipt))
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(bundle))
+    pub_path = tmp_path / "issuer.pub"
+    pub_path.write_text(issuer.public_key().public_bytes_raw().hex())
+    assert cli_main(["verify-offline", str(doc), "--bundle", str(bundle_path), "--bundle-pubkey", str(pub_path)]) == 1
+    with pytest.raises(SystemExit):
+        cli_main(["verify-offline", str(doc), "--bundle", str(bundle_path)])
+
+
+def test_future_issued_bundle_rejected():
+    issuer = Ed25519PrivateKey.generate()
+    issuer_hex = issuer.public_key().public_bytes_raw().hex()
+    bundle = create_offline_trust_bundle(
+        issuer_public_keys=[issuer_hex],
+        pinned_cards=[],
+        valid_hours=1,
+        private_key=issuer,
+        issued_at=_future(60 * 24 * 30),
+    )
+    result = verify_offline_trust_bundle(bundle)
+    assert result.ok is False
+    assert result.reason == "trust bundle not yet valid"
+
+
+def test_revoked_intermediate_hop_card_rejects_chain():
+    human = Ed25519PrivateKey.generate()
+    agent = Ed25519PrivateKey.generate()
+    leaf = Ed25519PrivateKey.generate()
+    human_hex = human.public_key().public_bytes_raw().hex()
+    expires = _future(30)
+    hop0 = build_hop(
+        index=0,
+        wimse_id="spiffe://plant/agent/orchestrator",
+        card_id="revoked-orchestrator",
+        public_key=agent.public_key().public_bytes_raw().hex(),
+        scopes=["carapace:read:plc"],
+        expires_at=expires,
+    )
+    hop1 = build_hop(
+        index=1,
+        wimse_id="spiffe://plant/agent/leaf",
+        card_id="agent-leaf",
+        public_key=leaf.public_key().public_bytes_raw().hex(),
+        scopes=["carapace:read:plc"],
+        expires_at=expires,
+        parent=hop0,
+    )
+    chain = create_delegation_chain(
+        human_principal="spiffe://plant/user/alice",
+        authority_role="plant_operator",
+        granted_scopes=["carapace:read:plc"],
+        workload_id="agent-leaf",
+        hops=[hop0, hop1],
+        private_key=human,
+        expires_at=expires,
+    )
+    clean = create_offline_trust_bundle(issuer_public_keys=[human_hex], pinned_cards=[], private_key=human)
+    assert verify_offline(chain, clean, trusted_bundle_keys=[human_hex]).ok is True
+    revoked = create_offline_trust_bundle(
+        issuer_public_keys=[human_hex],
+        pinned_cards=[],
+        revoked_card_ids=["revoked-orchestrator"],
+        private_key=human,
+    )
+    result = verify_offline(chain, revoked, trusted_bundle_keys=[human_hex])
+    assert result.ok is False
+    assert result.reason == "revoked card"
