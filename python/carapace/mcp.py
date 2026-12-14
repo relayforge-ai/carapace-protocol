@@ -30,6 +30,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from .enforce import CapabilityDenied, CardExpired, enforce_all
 from .receipt import create_receipt
 from .receipt_protocol import canonical_bytes
+from .wimse import (
+    DEFAULT_MAX_TTL_MINUTES,
+    ChainVerifyResult,
+    verify_delegation_chain_envelope,
+)
 
 # Optional SDK imports stay at module level so a missing extra is a caught
 # ImportError rather than a hard dependency of ``import carapace``.
@@ -50,7 +55,9 @@ except ImportError:  # mcp 2.x removed this path
 _ToolErrorBase = _McpToolError or _FastToolError or Exception
 
 AGENT_CARD_META_KEY = "io.carapace/agent_card"
+DELEGATION_CHAIN_META_KEY = "io.carapace/delegation_chain"
 _CARD_META_KEYS = (AGENT_CARD_META_KEY, "carapace_agent_card")
+_CHAIN_META_KEYS = (DELEGATION_CHAIN_META_KEY, "carapace_delegation_chain")
 _AGENT_ID = re.compile(r"[A-Za-z0-9_.:-]{1,512}\Z")
 _ARIA_DEFAULT = "https://api.relayforge.tools"
 
@@ -176,7 +183,7 @@ def _mapping_get(meta: Any, key: str) -> Any:
     return None
 
 
-def _card_from_context(value: Any) -> Any:
+def _meta_from_context(value: Any, keys: Sequence[str]) -> Any:
     if not _is_context(value):
         return None
     try:
@@ -186,11 +193,19 @@ def _card_from_context(value: Any) -> Any:
     if request_context is None:
         return None
     meta = getattr(request_context, "meta", None)
-    for key in _CARD_META_KEYS:
+    for key in keys:
         found = _mapping_get(meta, key)
         if found is not None:
             return found
     return None
+
+
+def _card_from_context(value: Any) -> Any:
+    return _meta_from_context(value, _CARD_META_KEYS)
+
+
+def _chain_from_context(value: Any) -> Any:
+    return _meta_from_context(value, _CHAIN_META_KEYS)
 
 
 def _is_context(value: Any) -> bool:
@@ -220,6 +235,14 @@ def _coerce_card(value: Any) -> Mapping[str, Any] | None:
     raise CarapaceGuardError("bad_signature", "calling agent card signature is invalid")
 
 
+def _coerce_chain(value: Any) -> Mapping[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return value
+    raise CarapaceGuardError("delegation", "human delegation chain is invalid")
+
+
 def _authorize(
     card: Mapping[str, Any] | None,
     scopes: Sequence[str],
@@ -227,18 +250,42 @@ def _authorize(
     verify_aria: bool,
     aria_verifier: Callable[[Mapping[str, Any]], bool] | None,
     aria_url: str | None,
-) -> Mapping[str, Any]:
+    require_expiry: bool,
+    require_human_delegation: bool,
+    delegation_chain: Mapping[str, Any] | None,
+    max_human_ttl_minutes: int,
+) -> tuple[Mapping[str, Any], ChainVerifyResult | None]:
     if card is None:
         raise CarapaceGuardError("missing_card", "calling agent card is missing")
     verify_agent_card(card)
     if not isinstance(card.get("id"), str) or not card.get("id"):
         raise CarapaceGuardError("bad_signature", "calling agent card is missing id")
+    if require_expiry and card.get("expires_at") is None:
+        raise CarapaceGuardError("expiry_required", "calling agent card is missing expires_at")
     try:
         enforce_all(card, scopes, check_expiry=True)
     except CardExpired as exc:
         raise CarapaceGuardError("expired", "calling agent card is expired") from exc
     except CapabilityDenied as exc:
         raise CarapaceGuardError("scope", f"calling agent card is missing required scope '{exc.required}'") from exc
+
+    chain_result: ChainVerifyResult | None = None
+    if require_human_delegation or delegation_chain is not None:
+        if delegation_chain is None:
+            raise CarapaceGuardError("delegation", "human delegation chain is required")
+        chain_result = verify_delegation_chain_envelope(
+            delegation_chain,
+            agent_card=card,
+            required_scopes=scopes,
+            max_ttl_minutes=max_human_ttl_minutes,
+        )
+        if not chain_result.ok:
+            reason = chain_result.reason or "human delegation rejected"
+            code = "delegation_expired" if "expired" in reason else "delegation"
+            if "escalation" in reason or "intersection" in reason or "exceeds" in reason:
+                code = "scope"
+            raise CarapaceGuardError(code, reason)
+
     if verify_aria:
         verifier = aria_verifier or (lambda presented: default_aria_verifier(presented, aria_url=aria_url))
         try:
@@ -247,7 +294,7 @@ def _authorize(
             raise CarapaceGuardError("aria_rejected", "ARIA rejected the calling agent card") from exc
         if not accepted:
             raise CarapaceGuardError("aria_rejected", "ARIA rejected the calling agent card")
-    return card
+    return card, chain_result
 
 
 def carapace_guarded_tool(
@@ -258,6 +305,9 @@ def carapace_guarded_tool(
     signing_key: bytes | None = None,
     tool_id: str | None = None,
     aria_url: str | None = None,
+    require_expiry: bool = False,
+    require_human_delegation: bool = False,
+    max_human_ttl_minutes: int = DEFAULT_MAX_TTL_MINUTES,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Wrap an MCP tool so only a valid agent card can run it.
 
@@ -269,10 +319,16 @@ def carapace_guarded_tool(
     ``signing_key`` is the 32-byte Ed25519 seed that signs the receipt. It is
     not written to the receipt. ``aria_verifier`` replaces the network check
     when ``verify_aria`` is true.
+
+    ``require_expiry`` (default False) rejects immortal cards that omit
+    ``expires_at``. ``require_human_delegation`` (default False) requires a
+    verified WIMSE DelegationChainV1 for safety-critical tools.
     """
     scopes = _validate_scopes(required_scopes)
     if not isinstance(signing_key, (bytes, bytearray)) or len(signing_key) != 32:
         raise ValueError("signing_key must be the 32-byte Ed25519 seed used to sign tool receipts")
+    if not isinstance(max_human_ttl_minutes, int) or max_human_ttl_minutes <= 0:
+        raise ValueError("max_human_ttl_minutes must be a positive integer")
     seed = bytes(signing_key)
     Ed25519PrivateKey.from_private_bytes(seed)
 
@@ -280,78 +336,121 @@ def carapace_guarded_tool(
         resolved_tool_id = tool_id or getattr(fn, "__name__", "tool")
         parameters = inspect.signature(fn).parameters
         accepts_card = "agent_card" in parameters
+        accepts_chain = "delegation_chain" in parameters
         box: dict[str, Any] = {"fn": None}
 
-        def split(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Mapping[str, Any], tuple[Any, ...], dict[str, Any], dict[str, Any]]:
+        def split(
+            args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> tuple[Mapping[str, Any], ChainVerifyResult | None, Mapping[str, Any] | None, tuple[Any, ...], dict[str, Any], dict[str, Any]]:
             working = dict(kwargs)
             presented = _coerce_card(working.pop("agent_card", None))
-            if presented is None:
+            chain = _coerce_chain(working.pop("delegation_chain", None))
+            if presented is None or chain is None:
                 for value in list(args) + list(working.values()):
-                    found = _card_from_context(value)
-                    if found is not None:
-                        presented = _coerce_card(found)
-                        break
-            card = _authorize(
+                    if presented is None:
+                        found_card = _card_from_context(value)
+                        if found_card is not None:
+                            presented = _coerce_card(found_card)
+                    if chain is None:
+                        found_chain = _chain_from_context(value)
+                        if found_chain is not None:
+                            chain = _coerce_chain(found_chain)
+            card, chain_result = _authorize(
                 presented,
                 scopes,
                 verify_aria=verify_aria,
                 aria_verifier=aria_verifier,
                 aria_url=aria_url,
+                require_expiry=require_expiry,
+                require_human_delegation=require_human_delegation,
+                delegation_chain=chain,
+                max_human_ttl_minutes=max_human_ttl_minutes,
             )
             call_kwargs = dict(working)
             if accepts_card:
                 call_kwargs["agent_card"] = card
+            if accepts_chain and chain is not None:
+                call_kwargs["delegation_chain"] = chain
             receipt_kwargs = {
                 key: value
                 for key, value in working.items()
                 if not _is_context(value)
             }
             receipt_args = [value for value in args if not _is_context(value)]
-            return card, args, call_kwargs, {"args": receipt_args, "kwargs": receipt_kwargs}
+            return card, chain_result, chain, args, call_kwargs, {"args": receipt_args, "kwargs": receipt_kwargs}
 
-        def emit(card: Mapping[str, Any], receipt_args: dict[str, Any], result: Any, status: str) -> None:
-            agent_id = card.get("id")
+        def emit(
+            card: Mapping[str, Any],
+            chain_result: ChainVerifyResult | None,
+            chain: Mapping[str, Any] | None,
+            receipt_args: dict[str, Any],
+            result: Any,
+            status: str,
+        ) -> None:
+            workload_id = card.get("id") if isinstance(card.get("id"), str) else None
+            human_principal = None
+            authorization_id = None
+            if chain_result is not None and chain_result.ok:
+                if isinstance(chain_result.workload_id, str):
+                    workload_id = chain_result.workload_id
+                human_principal = chain_result.human_principal
+                if isinstance(chain, Mapping) and isinstance(chain.get("content_hash"), str):
+                    authorization_id = chain["content_hash"]
             receipt = create_receipt(
                 resolved_tool_id,
                 receipt_args,
                 result,
-                agent_id=agent_id if isinstance(agent_id, str) else None,
+                agent_id=workload_id,
+                authorization_id=authorization_id if isinstance(authorization_id, str) else (
+                    human_principal if isinstance(human_principal, str) else None
+                ),
                 status=status,
                 private_key_bytes=seed,
             )
+            # Two facts, two tokens: workload on agent_id, human on authorization_id
+            # (chain content_hash when present), both logged beside the receipt.
             box["fn"].last_receipt = receipt
+            box["fn"].last_workload_id = workload_id
+            box["fn"].last_human_principal = human_principal
+            box["fn"].last_execution_facts = {
+                "workload_id": workload_id,
+                "human_principal": human_principal,
+            }
 
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def wrapper(*args: Any, **kwargs: Any) -> Any:
-                card, call_args, call_kwargs, receipt_args = split(args, kwargs)
+                card, chain_result, chain, call_args, call_kwargs, receipt_args = split(args, kwargs)
                 try:
                     result = await fn(*call_args, **call_kwargs)
                 except Exception:
                     try:
-                        emit(card, receipt_args, None, "error")
+                        emit(card, chain_result, chain, receipt_args, None, "error")
                     except (ValueError, TypeError):
                         pass
                     raise
-                emit(card, receipt_args, result, "ok")
+                emit(card, chain_result, chain, receipt_args, result, "ok")
                 return result
         else:
             @functools.wraps(fn)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
-                card, call_args, call_kwargs, receipt_args = split(args, kwargs)
+                card, chain_result, chain, call_args, call_kwargs, receipt_args = split(args, kwargs)
                 try:
                     result = fn(*call_args, **call_kwargs)
                 except Exception:
                     try:
-                        emit(card, receipt_args, None, "error")
+                        emit(card, chain_result, chain, receipt_args, None, "error")
                     except (ValueError, TypeError):
                         pass
                     raise
-                emit(card, receipt_args, result, "ok")
+                emit(card, chain_result, chain, receipt_args, result, "ok")
                 return result
 
         box["fn"] = wrapper
         wrapper.last_receipt = None  # type: ignore[attr-defined]
+        wrapper.last_workload_id = None  # type: ignore[attr-defined]
+        wrapper.last_human_principal = None  # type: ignore[attr-defined]
+        wrapper.last_execution_facts = None  # type: ignore[attr-defined]
         return wrapper
 
     return decorate

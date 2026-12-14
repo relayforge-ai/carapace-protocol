@@ -1,11 +1,11 @@
 # RFC 0002 — WIMSE-AIMS `delegation_chain` (draft)
 
-Status: **Draft for 0.6.1. Not implemented.**
+Status: **Implemented in 0.6.1-dev (WO-CA-003).** Package versions remain 0.6.0 until release tag.
 Target: Carapace Protocol 0.6.1
 Depends on: Carapace v2 Ed25519 + JCS envelopes (0.5.1 receipts), existing 0.3 delegation tokens
 Related work outside this repository: ARIA revocation-latency harness
 
-This document specifies a planned optional `delegation_chain` so a verifier can check, without inventing a second signature algorithm, that a chain of agents attenuated a caller's authority. It does not change the 0.5.1 receipt field set, and no code in this revision reads or writes the field.
+This document specifies an optional `delegation_chain` sibling envelope so a verifier can check, without inventing a second signature algorithm, that a chain of agents attenuated a caller's authority — including a cryptographically signed human principal binding. It does not change the 0.5.1 receipt field set.
 
 ## Motivation
 
@@ -40,6 +40,12 @@ The chain is a sibling v2 envelope:
   "payload_type": "DelegationChainV1",
   "payload": {
     "principal_wimse_id": "spiffe://example.org/user/alice",
+    "human_principal": "spiffe://example.org/user/alice",
+    "authority_role": "plant_operator",
+    "granted_scopes": ["carapace:read:email"],
+    "issued_at": "2026-12-13T00:00:00Z",
+    "expires_at": "2026-12-13T00:30:00Z",
+    "workload_id": "spiffe://plant/agent/dawes-12b",
     "hops": [
       {
         "index": 0,
@@ -47,7 +53,7 @@ The chain is a sibling v2 envelope:
         "card_id": "card-uuid",
         "public_key": "lowercase-hex-64",
         "scopes": ["carapace:read:email"],
-        "expires_at": "2026-12-31T00:00:00Z",
+        "expires_at": "2026-12-13T00:30:00Z",
         "parent_content_hash": null,
         "audience": ["tool:inbox"]
       }
@@ -58,6 +64,8 @@ The chain is a sibling v2 envelope:
   "signature": "lowercase-hex-128"
 }
 ```
+
+Human-binding fields (`human_principal`, `authority_role`, `granted_scopes`, `issued_at`, `expires_at`, `workload_id`) are required on the payload. `human_principal` must equal `principal_wimse_id`. High-risk scopes use a configurable short TTL cap (default ≤ 60 minutes). Verifiers enforce that requested tool scopes are a subset of **both** the agent card OwnerBlock capabilities and `granted_scopes` (intersection rule).
 
 Digest and signature match 0.5.1 receipts:
 

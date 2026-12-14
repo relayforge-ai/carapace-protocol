@@ -1,4 +1,4 @@
-"""Carapace command line. Eval attestation commands are additive."""
+"""Carapace command line. Eval attestation and offline trust-bundle commands."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
 
 from .attestation import AttestationValidationError, attest_eval, verify_eval
+from .trust_bundle import (
+    TrustBundleValidationError,
+    create_offline_trust_bundle,
+    verify_offline,
+    verify_offline_trust_bundle,
+)
 
 
 def _fail(message: str, stream: TextIO | None = None) -> int:
@@ -110,6 +116,90 @@ def verify_command(attestation_path: Path, pubkey_path: Path) -> int:
     return 0
 
 
+def _load_cards(paths: list[Path]) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
+    for path in paths:
+        raw = _read_json(path)
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    raise ValueError(f"{path} card list entries must be objects")
+                cards.append(item)
+        elif isinstance(raw, dict):
+            cards.append(raw)
+        else:
+            raise ValueError(f"{path} must contain a card object or array")
+    return cards
+
+
+def _load_revocations(path: Path | None) -> tuple[list[str], list[str], int]:
+    if path is None:
+        return [], [], 1
+    raw = _read_json(path)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    cards = raw.get("revoked_card_ids", [])
+    attestations = raw.get("revoked_attestation_ids", [])
+    epoch = raw.get("revocation_epoch", 1)
+    if not isinstance(cards, list) or not isinstance(attestations, list):
+        raise ValueError("revocation lists must be arrays")
+    if isinstance(epoch, bool) or not isinstance(epoch, int):
+        raise ValueError("revocation_epoch must be an integer")
+    return [str(item) for item in cards], [str(item) for item in attestations], epoch
+
+
+def bundle_create_command(
+    card_paths: list[Path],
+    key_path: Path,
+    out_path: Path,
+    *,
+    revocations_path: Path | None,
+    valid_hours: float,
+    issuer_keys: list[str] | None,
+) -> int:
+    try:
+        private_key = load_private_key(key_path)
+        cards = _load_cards(card_paths)
+        revoked_cards, revoked_attestations, epoch = _load_revocations(revocations_path)
+        signer = private_key.public_key().public_bytes_raw().hex()
+        keys = list(issuer_keys or [])
+        if signer not in keys:
+            keys.append(signer)
+        bundle = create_offline_trust_bundle(
+            issuer_public_keys=keys,
+            pinned_cards=cards,
+            revoked_card_ids=revoked_cards,
+            revoked_attestation_ids=revoked_attestations,
+            revocation_epoch=epoch,
+            valid_hours=valid_hours,
+            private_key=private_key,
+        )
+        out_path.write_text(json.dumps(bundle, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except (TrustBundleValidationError, ValueError, OSError) as exc:
+        return _fail(str(exc))
+    print(f"wrote OfflineTrustBundleV1 to {out_path}")
+    return 0
+
+
+def verify_offline_command(document_path: Path, bundle_path: Path) -> int:
+    try:
+        document = _read_json(document_path)
+        bundle = _read_json(bundle_path)
+        if not isinstance(document, dict) or not isinstance(bundle, dict):
+            return _fail("document and bundle must be JSON objects")
+    except ValueError as exc:
+        return _fail(str(exc))
+    # Explicitly verify the bundle first so CLI failures name the cause.
+    bundle_check = verify_offline_trust_bundle(bundle)
+    if not bundle_check.ok:
+        return _fail(f"bundle verification failed: {bundle_check.reason}")
+    result = verify_offline(document, bundle)
+    if not result.ok:
+        return _fail(f"offline verification failed: {result.reason}")
+    print(f"verified offline ({result.kind})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="carapace", description="Carapace protocol tools")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -121,6 +211,40 @@ def build_parser() -> argparse.ArgumentParser:
     verify = commands.add_parser("verify-eval", help="Verify a signed EvalAttestationV1 envelope")
     verify.add_argument("attestation", type=Path, help="Signed attestation JSON")
     verify.add_argument("--pubkey", required=True, type=Path, help="Ed25519 public key file")
+
+    bundle = commands.add_parser(
+        "bundle-create",
+        help="Create a signed OfflineTrustBundleV1 for air-gapped verification",
+    )
+    bundle.add_argument(
+        "--cards",
+        nargs="+",
+        required=True,
+        type=Path,
+        help="Pinned agent card JSON file(s)",
+    )
+    bundle.add_argument(
+        "--revocations",
+        type=Path,
+        default=None,
+        help="JSON with revoked_card_ids / revoked_attestation_ids / revocation_epoch",
+    )
+    bundle.add_argument("--valid-hours", type=float, default=24.0, help="Bundle validity window")
+    bundle.add_argument("--key", required=True, type=Path, help="Issuer Ed25519 private key")
+    bundle.add_argument("--out", required=True, type=Path, help="Output trust_bundle.json path")
+    bundle.add_argument(
+        "--issuer-key",
+        action="append",
+        default=[],
+        help="Additional trusted issuer public key hex (repeatable)",
+    )
+
+    offline = commands.add_parser(
+        "verify-offline",
+        help="Verify a receipt or attestation against an OfflineTrustBundleV1 (no network)",
+    )
+    offline.add_argument("document", type=Path, help="Receipt, attestation, or chain JSON")
+    offline.add_argument("--bundle", required=True, type=Path, help="Signed trust bundle JSON")
     return parser
 
 
@@ -131,4 +255,15 @@ def main(argv: list[str] | None = None) -> int:
         return attest_command(args.manifest, args.key)
     if args.command == "verify-eval":
         return verify_command(args.attestation, args.pubkey)
+    if args.command == "bundle-create":
+        return bundle_create_command(
+            args.cards,
+            args.key,
+            args.out,
+            revocations_path=args.revocations,
+            valid_hours=args.valid_hours,
+            issuer_keys=args.issuer_key,
+        )
+    if args.command == "verify-offline":
+        return verify_offline_command(args.document, args.bundle)
     return _fail(f"unknown command: {args.command}")

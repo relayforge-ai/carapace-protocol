@@ -109,5 +109,29 @@ from carapace.attestation import (
     attest_eval,
     verify_eval,
 )
+from carapace.wimse import (
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_TTL_MINUTES,
+    DOMAIN as WIMSE_CHAIN_DOMAIN,
+    PAYLOAD_TYPE as WIMSE_CHAIN_PAYLOAD_TYPE,
+    ChainVerifyResult,
+    WimseValidationError,
+    build_hop,
+    create_delegation_chain,
+    hop_content_hash,
+    intersection_allows,
+    parse_delegation_chain_payload,
+    scopes_are_subset,
+    verify_delegation_chain_envelope,
+)
+from carapace.trust_bundle import (
+    DOMAIN as OFFLINE_TRUST_BUNDLE_DOMAIN,
+    PAYLOAD_TYPE as OFFLINE_TRUST_BUNDLE_PAYLOAD_TYPE,
+    OfflineVerifyResult,
+    TrustBundleValidationError,
+    create_offline_trust_bundle,
+    verify_offline,
+    verify_offline_trust_bundle,
+)
 
 __version__ = "0.6.0"

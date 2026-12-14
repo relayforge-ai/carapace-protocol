@@ -155,3 +155,39 @@ export {
   type EvalAttestationEnvelope,
   type EvalAttestationV1,
 } from './attestation';
+
+// v0.6.1-dev — WIMSE human-delegation chain + offline trust bundles.
+export {
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_TTL_MINUTES,
+  WIMSE_CHAIN_DOMAIN,
+  WIMSE_CHAIN_PAYLOAD_TYPE,
+  WimseValidationError,
+  buildHop,
+  createDelegationChain,
+  hopContentHash,
+  intersectionAllows,
+  parseDelegationChainPayload,
+  scopesAreSubset,
+  verifyDelegationChainEnvelope,
+  type ChainVerifyResult,
+  type DelegationChainEnvelope,
+  type DelegationChainV1,
+  type DelegationHop,
+} from './wimse';
+
+export {
+  ATTESTATION_DOMAIN,
+  OFFLINE_TRUST_BUNDLE_DOMAIN,
+  OFFLINE_TRUST_BUNDLE_PAYLOAD_TYPE,
+  RECEIPT_DOMAIN,
+  TrustBundleValidationError,
+  createOfflineTrustBundle,
+  parseTrustBundlePayload,
+  verifyOffline,
+  verifyOfflineTrustBundle,
+  type OfflineTrustBundleEnvelope,
+  type OfflineTrustBundleV1,
+  type OfflineVerifyResult,
+  type RevocationSnapshot,
+} from './trust-bundle';

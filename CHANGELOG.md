@@ -2,6 +2,29 @@
 
 All notable changes to the Carapace Protocol are documented here.
 
+## [0.6.1-dev] — unreleased (WO-CA-003)
+
+### Added
+- **WIMSE-AIMS DelegationChainV1** — sibling v2 envelope
+  (`carapace.delegation-chain.v1`) with human-principal binding
+  (`human_principal`, `authority_role`, `granted_scopes`, `issued_at`,
+  `expires_at`, `workload_id`) and attenuated hops. Verifier enforces
+  signature, expiry, parent commitment, and the human∩card scope
+  intersection rule. Python (`carapace.wimse`) and TypeScript (`wimse.ts`).
+- **MCP guard hardening** — `@carapace_guarded_tool` gains
+  `require_expiry=False` (reject immortal cards when True) and
+  `require_human_delegation=False`. Successful calls log `workload_id` and
+  `human_principal` beside the signed v2 receipt (`agent_id` /
+  `authorization_id` + `last_execution_facts`).
+- **OfflineTrustBundleV1** — signed air-gap bundle of issuer public keys,
+  pinned cards, and a revocation snapshot. CLI:
+  `carapace bundle-create` / `carapace verify-offline` (zero network I/O).
+
+### Compatibility
+- Package versions remain **0.6.0** (no PyPI/npm publish, no release tag).
+- 0.5.1 v2 receipts and EvalAttestationV1 unchanged. Unknown receipt fields
+  such as `delegation_chain` still fail closed.
+
 ## [0.6.0] — 2026-12-13
 
 ### Added
