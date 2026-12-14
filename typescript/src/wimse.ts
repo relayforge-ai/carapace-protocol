@@ -10,6 +10,7 @@ export const WIMSE_CHAIN_DOMAIN = 'carapace.delegation-chain.v1';
 export const WIMSE_CHAIN_PAYLOAD_TYPE = 'DelegationChainV1';
 export const DEFAULT_MAX_TTL_MINUTES = 60;
 export const DEFAULT_MAX_DEPTH = 5;
+export const MAX_CLOCK_SKEW_SECONDS = 60;
 
 const PAYLOAD_FIELDS = [
   'principal_wimse_id',
@@ -420,6 +421,11 @@ export async function verifyDelegationChainEnvelope(
   const clock = opts.now ?? new Date();
   const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxTtl = opts.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES;
+  // Without this, a chain pre-minted with a future issued_at stays usable from
+  // now until expires_at, bypassing the TTL cap.
+  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < Date.parse(payload.issued_at)) {
+    return { ok: false, reason: 'human delegation not yet valid' };
+  }
   if (clock.getTime() >= Date.parse(payload.expires_at)) {
     return { ok: false, reason: 'human delegation expired' };
   }

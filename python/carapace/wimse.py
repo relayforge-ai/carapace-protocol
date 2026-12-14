@@ -24,6 +24,7 @@ PAYLOAD_TYPE = "DelegationChainV1"
 ENVELOPE_VERSION = "2"
 DEFAULT_MAX_TTL_MINUTES = 60
 DEFAULT_MAX_DEPTH = 5
+MAX_CLOCK_SKEW_SECONDS = 60
 
 _SIGNED_FIELDS = ("envelope_version", "domain", "payload_type", "payload", "public_key")
 _ENVELOPE_FIELDS = set(_SIGNED_FIELDS) | {"content_hash", "signature"}
@@ -349,6 +350,10 @@ def verify_delegation_chain_envelope(
 
     clock = now or datetime.now(timezone.utc)
     chain_expires = _parse_time(payload["expires_at"])
+    # Without this, a chain pre-minted with a future issued_at stays usable from
+    # now until expires_at, bypassing the TTL cap.
+    if clock + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS) < _parse_time(payload["issued_at"]):
+        return ChainVerifyResult(False, "human delegation not yet valid")
     if clock >= chain_expires:
         return ChainVerifyResult(False, "human delegation expired")
     span = chain_expires - _parse_time(payload["issued_at"])
