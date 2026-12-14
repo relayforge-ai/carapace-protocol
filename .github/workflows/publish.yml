@@ -1,12 +1,19 @@
 name: Publish Packages
 
+# Publishing builds the commit GitHub attests in the OIDC token and the
+# provenance statement (github.sha on github.ref). A manual run must therefore
+# be dispatched on the tag itself:
+#   gh workflow run publish.yml --ref v0.6.1 -f tag=v0.6.1
+# Dispatching on main while checking out the tag attests main's commit for a
+# tarball built from the tag, which is what the v0.6.0 npm dispatch did.
+
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish, for example v0.4.0"
+        description: "Release tag to publish (must equal the ref the workflow runs on), for example v0.6.1"
         required: true
         type: string
 
@@ -24,10 +31,16 @@ jobs:
     environment:
       name: npm
       url: https://www.npmjs.com/package/carapace-sdk
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
+      - name: Verify the run is on the release tag
+        run: |
+          if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::Run ref is $GITHUB_REF, expected refs/tags/$RELEASE_TAG. Dispatch with --ref $RELEASE_TAG."
+            exit 1
+          fi
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -50,27 +63,77 @@ jobs:
           npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
           sed -i '/_authToken/d' "$npmrc"
           echo "NODE_AUTH_TOKEN=" >> "$GITHUB_ENV"
-      - name: Verify tag matches npm version
+      - name: Verify package metadata matches the tag and provenance
+        # npm rejects provenance when repository.url does not name the
+        # repository in the signing certificate.
         working-directory: typescript
         run: |
-          tag="${RELEASE_TAG#v}"
-          version="$(node -p "require('./package.json').version")"
-          test "$version" = "$tag"
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          node -e '
+            const p = require("./package.json");
+            const errors = [];
+            const tag = process.env.RELEASE_TAG.replace(/^v/, "");
+            const repo = `git+https://github.com/${process.env.GITHUB_REPOSITORY}.git`;
+            if (p.name !== "carapace-sdk") errors.push(`name is ${p.name}, expected carapace-sdk`);
+            if (p.version !== tag) errors.push(`version is ${p.version}, expected ${tag}`);
+            if (p.private) errors.push("private is set");
+            if (!p.repository || p.repository.url !== repo) errors.push(`repository.url is ${p.repository && p.repository.url}, expected ${repo}`);
+            if (p.repository && p.repository.directory !== "typescript") errors.push("repository.directory must be typescript");
+            const cfg = p.publishConfig || {};
+            if (cfg.registry && cfg.registry.replace(/\/$/, "") !== "https://registry.npmjs.org") errors.push(`publishConfig.registry is ${cfg.registry}`);
+            if (cfg.tag && cfg.tag !== "latest") errors.push(`publishConfig.tag is ${cfg.tag}`);
+            if (cfg.access && cfg.access !== "public") errors.push(`publishConfig.access is ${cfg.access}`);
+            if (errors.length) { errors.forEach((e) => console.error(`::error::${e}`)); process.exit(1); }
+          '
       - name: Install
         working-directory: typescript
         run: npm ci
-      - name: Build
+      - name: Build and test
         working-directory: typescript
-        run: npm run build
+        run: |
+          npm run build
+          npm test
+      - name: Check whether this version is already published
+        id: existing
+        working-directory: typescript
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "carapace-sdk@$version" version --prefer-online >/dev/null 2>&1; then
+            echo "carapace-sdk@$version is already on npm; skipping publish."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish
-        # The release tag is independently tested before registry publication.
         # Trusted publishing authenticates with the job OIDC token. Do not set
         # NODE_AUTH_TOKEN or NPM_TOKEN here; a token takes precedence over OIDC.
-        if: success()
+        if: steps.existing.outputs.published != 'true'
         working-directory: typescript
-        run: npm test && npm publish --provenance
+        run: npm publish --provenance --access public --tag latest
+      - name: Verify the version is visible on npm with provenance
+        # npm accepts a publish before it finishes processing it. "+ name@version"
+        # alone is not proof; v0.6.0 printed it and never appeared.
+        working-directory: typescript
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          deadline=$(( $(date +%s) + 900 ))
+          delay=5
+          while :; do
+            if npm view "carapace-sdk@$version" version --prefer-online >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::carapace-sdk@$version is not visible on npm after 15 minutes."
+              exit 1
+            fi
+            sleep "$delay"
+            delay=$(( delay < 30 ? delay * 2 : 30 ))
+          done
+          attestations="$(npm view "carapace-sdk@$version" dist.attestations.provenance.predicateType --prefer-online)"
+          if [ -z "$attestations" ]; then
+            echo "::error::carapace-sdk@$version is on npm without a provenance attestation."
+            exit 1
+          fi
+          echo "carapace-sdk@$version is live with provenance ($attestations)."
 
   pypi:
     name: Publish PyPI package
@@ -82,10 +145,16 @@ jobs:
     environment:
       name: pypi
       url: https://pypi.org/project/carapace-sdk/
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
+      - name: Verify the run is on the release tag
+        run: |
+          if [ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]; then
+            echo "::error::Run ref is $GITHUB_REF, expected refs/tags/$RELEASE_TAG. Dispatch with --ref $RELEASE_TAG."
+            exit 1
+          fi
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -95,8 +164,6 @@ jobs:
           tag="${RELEASE_TAG#v}"
           version="$(python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")"
           test "$version" = "$tag"
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
       - name: Build
         working-directory: python
         run: |
@@ -108,3 +175,6 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: python/dist
+          # A rerun after a partial release (for example to retry npm) must not
+          # fail on files PyPI already has.
+          skip-existing: true
