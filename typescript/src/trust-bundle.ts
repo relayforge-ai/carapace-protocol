@@ -9,6 +9,8 @@ import {
   WIMSE_CHAIN_DOMAIN,
   WIMSE_CHAIN_PAYLOAD_TYPE,
   MAX_CLOCK_SKEW_SECONDS,
+  leafAliases,
+  parseRfc3339,
   verifyDelegationChainEnvelope,
 } from './wimse';
 
@@ -36,7 +38,7 @@ const SIGNED_FIELDS = ['envelope_version', 'domain', 'payload_type', 'payload', 
 const ENVELOPE_FIELDS = [...SIGNED_FIELDS, 'content_hash', 'signature'] as const;
 const HASH = /^[0-9a-f]{64}$/;
 const SIG = /^[0-9a-f]{128}$/;
-const ISO_TZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const PIN = /^[0-9a-fA-F]{64}$/;
 const ID = /^[A-Za-z0-9_.:/-]{1,512}$/;
 const SAFE_INT = 2 ** 53 - 1;
 
@@ -85,11 +87,17 @@ function exactKeys(value: object, expected: readonly string[]): boolean {
   return keys.length === expected.length && expected.every((key) => Object.prototype.hasOwnProperty.call(value, key));
 }
 
-function iso(value: unknown, field: string): string {
-  if (typeof value !== 'string' || !ISO_TZ.test(value)) {
-    throw new TrustBundleValidationError(`${field} must be an ISO-8601 timestamp with timezone`);
+function timeOf(value: unknown, field = 'timestamp'): number {
+  const millis = parseRfc3339(value);
+  if (millis === null) {
+    throw new TrustBundleValidationError(`${field} must be an RFC 3339 timestamp with timezone`);
   }
-  return value;
+  return millis;
+}
+
+function iso(value: unknown, field: string): string {
+  timeOf(value, field);
+  return value as string;
 }
 
 function idList(value: unknown, field: string): string[] {
@@ -170,7 +178,7 @@ export function parseTrustBundlePayload(data: unknown): OfflineTrustBundleV1 {
   }
   const issuedAt = iso(record.issued_at, 'issued_at');
   const validUntil = iso(record.valid_until, 'valid_until');
-  if (Date.parse(validUntil) <= Date.parse(issuedAt)) {
+  if (timeOf(validUntil) <= timeOf(issuedAt)) {
     throw new TrustBundleValidationError('valid_until must be after issued_at');
   }
   const snapshot = parseRevocationSnapshot(record.revocation_snapshot);
@@ -228,7 +236,7 @@ export async function createOfflineTrustBundle(opts: {
     throw new TrustBundleValidationError('valid_hours must be in (0, 720]');
   }
   const issued = opts.issuedAt ?? new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const validUntil = new Date(Date.parse(issued) + validHours * 3_600_000)
+  const validUntil = new Date(timeOf(issued, 'issued_at') + validHours * 3_600_000)
     .toISOString()
     .replace(/\.\d{3}Z$/, 'Z');
   const publicKey = hexOf(await crypto.subtle.exportKey('raw', opts.keyPair.publicKey));
@@ -264,8 +272,11 @@ export async function createOfflineTrustBundle(opts: {
 
 export async function verifyOfflineTrustBundle(
   envelope: unknown,
-  opts: { publicKeyHex?: string; now?: Date } = {},
+  opts: { publicKeyHex: string; now?: Date },
 ): Promise<OfflineVerifyResult> {
+  if (typeof opts?.publicKeyHex !== 'string' || !PIN.test(opts.publicKeyHex)) {
+    return { ok: false, reason: 'pinned public key is required', kind: 'bundle' };
+  }
   envelope = jsonSnapshot(envelope);
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) || !exactKeys(envelope, ENVELOPE_FIELDS)) {
     return { ok: false, reason: 'malformed envelope', kind: 'bundle' };
@@ -286,7 +297,7 @@ export async function verifyOfflineTrustBundle(
   if (typeof record.content_hash !== 'string' || !HASH.test(record.content_hash)) {
     return { ok: false, reason: 'malformed envelope', kind: 'bundle' };
   }
-  if (opts.publicKeyHex != null && opts.publicKeyHex.toLowerCase() !== record.public_key) {
+  if (opts.publicKeyHex.toLowerCase() !== record.public_key) {
     return { ok: false, reason: 'public key mismatch', kind: 'bundle' };
   }
 
@@ -324,10 +335,10 @@ export async function verifyOfflineTrustBundle(
   }
 
   const clock = opts.now ?? new Date();
-  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < Date.parse(payload.issued_at)) {
+  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < timeOf(payload.issued_at)) {
     return { ok: false, reason: 'trust bundle not yet valid', kind: 'bundle' };
   }
-  if (clock.getTime() >= Date.parse(payload.valid_until)) {
+  if (clock.getTime() >= timeOf(payload.valid_until)) {
     return { ok: false, reason: 'trust bundle expired', kind: 'bundle' };
   }
   return { ok: true, kind: 'bundle', revocation_checked: true, network_used: false };
@@ -424,7 +435,10 @@ export async function verifyOffline(
     const inner = document.payload as Record<string, unknown> | undefined;
     const workload = inner?.workload_id;
     const hops = Array.isArray(inner?.hops) ? (inner.hops as Array<Record<string, unknown> | null>) : [];
-    const revokedHop = hops.some((hop) => typeof hop?.card_id === 'string' && revokedCards.has(hop.card_id));
+    // A card can bind a hop by card_id or wimse_id, so both are revocable ids.
+    const revokedHop = hops.some((hop) =>
+      [hop?.card_id, hop?.wimse_id].some((id) => typeof id === 'string' && revokedCards.has(id)),
+    );
     if ((typeof workload === 'string' && revokedCards.has(workload)) || revokedHop) {
       return { ok: false, reason: 'revoked card', kind: 'delegation_chain', revocation_checked: true };
     }
@@ -437,19 +451,41 @@ export async function verifyOffline(
         revocation_checked: true,
       };
     }
-    const card = typeof workload === 'string' ? cards.get(workload) : undefined;
-    const result = await verifyDelegationChainEnvelope(document, {
-      publicKeyHex: publicKey,
-      agentCard: card as never,
-      now: opts.now,
-    });
-    if (!result.ok) {
+    const now = opts.now ?? new Date();
+    const result = await verifyDelegationChainEnvelope(document, { publicKeyHex: publicKey, now });
+    if (!result.ok || !result.chain) {
       return {
         ok: false,
         reason: result.reason ?? 'chain verification failed',
         kind: 'delegation_chain',
         revocation_checked: true,
       };
+    }
+    // Every pinned card the leaf can be bound to must bind it. With none,
+    // nothing ties the chain to an agent the bundle vouches for.
+    const boundCards = new Map<string, Record<string, unknown>>();
+    for (const alias of leafAliases(result.chain)) {
+      const pinnedCard = cards.get(alias);
+      if (pinnedCard) boundCards.set(alias, pinnedCard);
+    }
+    if (boundCards.size === 0) {
+      return {
+        ok: false,
+        reason: 'delegation chain leaf has no pinned card',
+        kind: 'delegation_chain',
+        revocation_checked: true,
+      };
+    }
+    for (const pinnedCard of boundCards.values()) {
+      const bound = await verifyDelegationChainEnvelope(document, { publicKeyHex: publicKey, agentCard: pinnedCard, now });
+      if (!bound.ok) {
+        return {
+          ok: false,
+          reason: bound.reason ?? 'chain verification failed',
+          kind: 'delegation_chain',
+          revocation_checked: true,
+        };
+      }
     }
     return { ok: true, kind: 'delegation_chain', revocation_checked: true, network_used: false };
   }

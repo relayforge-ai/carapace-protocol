@@ -338,7 +338,7 @@ def test_offline_verification_zero_network_and_rejects_revoked_or_expired(monkey
         private_key=issuer,
         issued_at=_past(120),
     )
-    expired = verify_offline_trust_bundle(expired_bundle)
+    expired = verify_offline_trust_bundle(expired_bundle, public_key_hex=issuer_hex)
     assert expired.ok is False
     assert expired.reason == "trust bundle expired"
 
@@ -443,11 +443,14 @@ def test_future_issued_chain_rejected_until_issued_at():
         issued_at=start.isoformat().replace("+00:00", "Z"),
         expires_at=(start + timedelta(minutes=60)).isoformat().replace("+00:00", "Z"),
     )
-    early = verify_delegation_chain_envelope(chain, agent_card=card, required_scopes=["carapace:read:plc"])
+    early = verify_delegation_chain_envelope(
+        chain, public_key_hex=chain["public_key"], agent_card=card, required_scopes=["carapace:read:plc"]
+    )
     assert early.ok is False
     assert early.reason == "human delegation not yet valid"
     on_time = verify_delegation_chain_envelope(
         chain,
+        public_key_hex=chain["public_key"],
         agent_card=card,
         required_scopes=["carapace:read:plc"],
         now=start + timedelta(minutes=1),
@@ -538,7 +541,7 @@ def test_future_issued_bundle_rejected():
         private_key=issuer,
         issued_at=_future(60 * 24 * 30),
     )
-    result = verify_offline_trust_bundle(bundle)
+    result = verify_offline_trust_bundle(bundle, public_key_hex=issuer_hex)
     assert result.ok is False
     assert result.reason == "trust bundle not yet valid"
 
@@ -575,11 +578,14 @@ def test_revoked_intermediate_hop_card_rejects_chain():
         private_key=human,
         expires_at=expires,
     )
-    clean = create_offline_trust_bundle(issuer_public_keys=[human_hex], pinned_cards=[], private_key=human)
+    leaf_card = _card(leaf, scopes=["carapace:read:plc"], expires_at=_future(120), card_id="agent-leaf")
+    clean = create_offline_trust_bundle(
+        issuer_public_keys=[human_hex], pinned_cards=[leaf_card], private_key=human
+    )
     assert verify_offline(chain, clean, trusted_bundle_keys=[human_hex]).ok is True
     revoked = create_offline_trust_bundle(
         issuer_public_keys=[human_hex],
-        pinned_cards=[],
+        pinned_cards=[leaf_card],
         revoked_card_ids=["revoked-orchestrator"],
         private_key=human,
     )

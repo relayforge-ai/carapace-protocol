@@ -20,7 +20,12 @@ from .receipt import verify_receipt
 from .receipt_protocol import DOMAIN as RECEIPT_DOMAIN
 from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
 from .wimse import DOMAIN as WIMSE_DOMAIN
-from .wimse import MAX_CLOCK_SKEW_SECONDS, verify_delegation_chain_envelope
+from .wimse import (
+    MAX_CLOCK_SKEW_SECONDS,
+    leaf_aliases,
+    parse_rfc3339,
+    verify_delegation_chain_envelope,
+)
 
 DOMAIN = "carapace.offline-trust-bundle.v1"
 PAYLOAD_TYPE = "OfflineTrustBundleV1"
@@ -41,9 +46,6 @@ _REVOCATION_FIELDS = (
     "revoked_attestation_ids",
     "valid_until",
 )
-_ISO_TZ = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z"
-)
 _SAFE_INT = 2**53 - 1
 _ID = re.compile(r"[A-Za-z0-9_.:/-]{1,512}\Z")
 
@@ -62,16 +64,15 @@ class OfflineVerifyResult:
 
 
 def _iso(value: Any, field: str) -> str:
-    if not isinstance(value, str) or _ISO_TZ.fullmatch(value) is None:
-        raise TrustBundleValidationError(f"{field} must be an ISO-8601 timestamp with timezone")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise TrustBundleValidationError(f"{field} must include timezone")
+    _parse_time(value, field)
     return value
 
 
-def _parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _parse_time(value: Any, field: str = "timestamp") -> datetime:
+    parsed = parse_rfc3339(value)
+    if parsed is None:
+        raise TrustBundleValidationError(f"{field} must be an RFC 3339 timestamp with timezone")
+    return parsed
 
 
 def _id_list(value: Any, field: str) -> list[str]:
@@ -191,7 +192,7 @@ def create_offline_trust_bundle(
         raise TrustBundleValidationError("valid_hours must be in (0, 720]")
     now = datetime.now(timezone.utc)
     issued = issued_at or now.isoformat().replace("+00:00", "Z")
-    valid_until = (_parse_time(issued) + timedelta(hours=valid_hours)).isoformat().replace(
+    valid_until = (_parse_time(issued, "issued_at") + timedelta(hours=valid_hours)).isoformat().replace(
         "+00:00", "Z"
     )
     payload = parse_trust_bundle_payload(
@@ -228,10 +229,12 @@ def create_offline_trust_bundle(
 def verify_offline_trust_bundle(
     envelope: Mapping[str, Any],
     *,
-    public_key_hex: str | None = None,
+    public_key_hex: str,
     now: datetime | None = None,
 ) -> OfflineVerifyResult:
-    """Verify bundle signature and validity window. No network I/O."""
+    """Verify bundle signature and validity window under a pinned signer key. No network I/O."""
+    if not isinstance(public_key_hex, str) or re.fullmatch(r"[0-9a-fA-F]{64}", public_key_hex) is None:
+        return OfflineVerifyResult(False, "pinned public key is required", kind="bundle")
     envelope = json_snapshot(envelope)
     if not isinstance(envelope, Mapping) or set(envelope) != _ENVELOPE_FIELDS:
         return OfflineVerifyResult(False, "malformed envelope", kind="bundle")
@@ -249,7 +252,7 @@ def verify_offline_trust_bundle(
         return OfflineVerifyResult(False, "malformed envelope", kind="bundle")
     if not isinstance(digest, str) or HEX64.fullmatch(digest) is None:
         return OfflineVerifyResult(False, "malformed envelope", kind="bundle")
-    if public_key_hex is not None and public_key_hex.lower() != public_key:
+    if public_key_hex.lower() != public_key:
         return OfflineVerifyResult(False, "public key mismatch", kind="bundle")
 
     try:
@@ -398,14 +401,15 @@ def verify_offline(
         chain_payload = document.get("payload")
         workload = chain_payload.get("workload_id") if isinstance(chain_payload, Mapping) else None
         hops = chain_payload.get("hops") if isinstance(chain_payload, Mapping) else None
-        hop_cards = {
-            card_id
+        # A card can bind a hop by card_id or wimse_id, so both are revocable ids.
+        hop_ids = {
+            value
             for hop in (hops if isinstance(hops, list) else [])
             if isinstance(hop, Mapping)
-            for card_id in (hop.get("card_id"),)
-            if isinstance(card_id, str)
+            for value in (hop.get("card_id"), hop.get("wimse_id"))
+            if isinstance(value, str)
         }
-        if (isinstance(workload, str) and workload in revoked_cards) or hop_cards & revoked_cards:
+        if (isinstance(workload, str) and workload in revoked_cards) or hop_ids & revoked_cards:
             return OfflineVerifyResult(
                 False, "revoked card", kind="delegation_chain", revocation_checked=True
             )
@@ -417,20 +421,38 @@ def verify_offline(
                 kind="delegation_chain",
                 revocation_checked=True,
             )
-        card = cards.get(workload) if isinstance(workload, str) else None
-        result = verify_delegation_chain_envelope(
-            document,
-            public_key_hex=public_key,
-            agent_card=card,
-            now=now,
-        )
-        if not result.ok:
+        clock = now or datetime.now(timezone.utc)
+        result = verify_delegation_chain_envelope(document, public_key_hex=public_key, now=clock)
+        if not result.ok or result.chain is None:
             return OfflineVerifyResult(
                 False,
                 result.reason or "chain verification failed",
                 kind="delegation_chain",
                 revocation_checked=True,
             )
+        # Every pinned card the leaf can be bound to must bind it. With none,
+        # nothing ties the chain to an agent the bundle vouches for.
+        bound_cards = {
+            alias: cards[alias] for alias in leaf_aliases(result.chain) if alias in cards
+        }
+        if not bound_cards:
+            return OfflineVerifyResult(
+                False,
+                "delegation chain leaf has no pinned card",
+                kind="delegation_chain",
+                revocation_checked=True,
+            )
+        for card in bound_cards.values():
+            bound = verify_delegation_chain_envelope(
+                document, public_key_hex=public_key, agent_card=card, now=clock
+            )
+            if not bound.ok:
+                return OfflineVerifyResult(
+                    False,
+                    bound.reason or "chain verification failed",
+                    kind="delegation_chain",
+                    revocation_checked=True,
+                )
         return OfflineVerifyResult(True, kind="delegation_chain", revocation_checked=True)
 
     return OfflineVerifyResult(False, "unsupported document type", network_used=False)

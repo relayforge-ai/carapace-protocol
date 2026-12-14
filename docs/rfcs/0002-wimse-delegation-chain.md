@@ -1,6 +1,6 @@
 # RFC 0002 — WIMSE-AIMS `delegation_chain` (draft)
 
-Status: **Implemented in 0.6.1-dev (WO-CA-003).** Package versions remain 0.6.0 until release tag.
+Status: **Implemented in 0.6.1 (WO-CA-003).**
 Target: Carapace Protocol 0.6.1
 Depends on: Carapace v2 Ed25519 + JCS envelopes (0.5.1 receipts), existing 0.3 delegation tokens
 Related work outside this repository: ARIA revocation-latency harness
@@ -83,7 +83,7 @@ Hop objects are proposed as follows.
 | `card_id` | Carapace card id for that agent, when one exists. |
 | `public_key` | Ed25519 public key this hop confirms for the next signature. |
 | `scopes` | Capability ids granted at this hop. Must be a subset of the previous hop. |
-| `expires_at` | ISO-8601 timestamp with a timezone. Must be no later than the previous hop. |
+| `expires_at` | RFC 3339 timestamp with a timezone. Must be no later than the previous hop. |
 | `parent_content_hash` | SHA-256 of the canonical previous hop object, or null at hop 0. |
 | `audience` | Resource identifiers this hop may call. Must be a subset of the previous audience when the parent set one. |
 
@@ -95,16 +95,17 @@ A tool receipt may *name* a chain by putting that envelope's `content_hash` in t
 
 A verifier that does not implement this draft ignores sibling chain envelopes and continues to verify 0.5.1 receipts exactly as it does today. A verifier that implements the draft applies the following rules in order and fails closed on the first miss. It does not infer missing hops.
 
-1. **Envelope.** `envelope_version` is `"2"`, `domain` is `carapace.delegation-chain.v1`, `payload_type` is `DelegationChainV1`, and the field set is exactly the seven envelope keys above. Recompute `content_hash`. On mismatch, reject. Verify `signature` with the embedded `public_key`. If the caller pinned a trust-anchor key, it must equal the embedded key for hop 0's envelope signature. Hop signatures, if added under the open question below, are checked separately.
+1. **Envelope.** `envelope_version` is `"2"`, `domain` is `carapace.delegation-chain.v1`, `payload_type` is `DelegationChainV1`, and the field set is exactly the seven envelope keys above. Recompute `content_hash`. On mismatch, reject. Verify `signature` with the embedded `public_key`. The caller must pin a trust-anchor key, and it must equal the embedded key; an unpinned envelope is rejected. Hop signatures, if added under the open question below, are checked separately.
 2. **Hop 0.** `index` is 0, `parent_content_hash` is null, `wimse_id` and `principal_wimse_id` are absolute URIs, `public_key` is 64 lowercase hex characters, `scopes` is a non-empty array of strings, and `expires_at` is in the future. Hop 0's `public_key` is a key the verifier already trusts, or hop 0's `card_id` resolves to a card whose owner key matches and whose card signature verifies. This draft does not choose which of those two anchors is mandatory.
 3. **Attenuation.** For each later hop, `scopes` is a subset of the previous hop's scopes (wildcard prefix rules match `carapace.enforce.has_capability`: a hop may narrow `carapace:read:*` to `carapace:read:email` and may not widen it). `audience`, when present on the parent, must contain the child's audience.
-4. **Expiry.** `expires_at` parses as an ISO-8601 timestamp with a timezone and is less than or equal to the parent's `expires_at`. A hop with no `expires_at` is invalid. Chains do not inherit the "absent expiry is allowed" card rule.
+4. **Expiry.** `expires_at` parses as a strict RFC 3339 timestamp with a timezone and is less than or equal to the parent's `expires_at`. Calendar-invalid dates (`2027-02-30`), hour 24, leap seconds, and offsets outside `00:00`–`23:59` are rejected, never normalized. A hop with no `expires_at` is invalid. Chains do not inherit the "absent expiry is allowed" card rule.
 5. **Parent commitment.** `parent_content_hash` equals the SHA-256 of the RFC 8785 encoding of the previous hop object alone (not the whole envelope).
 6. **Principal.** `principal_wimse_id` is identical on the payload for the whole chain. A hop whose `wimse_id` repeats an earlier hop is rejected.
 7. **Depth.** Reject when `len(hops)` exceeds the profile cap. The cap is not chosen in this draft; 0.3 tokens default `max_redelegation_depth` to a small integer and the chain cap should not silently exceed what the root hop allows.
 8. **Delegator binding (planned, not wired).** For hop `i > 0`, the signature that authorizes hop `i` must verify under hop `i-1`'s `public_key`, and the issuer of hop `i` must be hop `i-1`'s `card_id` or `wimse_id`. A chain that verifies under this rule was signed by each acting agent, not by an unrelated key the verifier happens to accept. This is the property in Nandakumar & Jennings, expressed with Ed25519 instead of a JWS `cnf` claim.
 9. **Revocation.** Attenuation does not imply the root is still enrolled. An online ARIA check, when the caller asked for one, is an additional fail-closed step. Offline verification must say so in its result and must not be reported as "revocation clear".
-10. **Absence.** A tool receipt, card, or 0.3 `DelegationToken` with no chain envelope is valid under its existing rules. Lack of a chain is not a failure.
+10. **Card binding.** When the verifier is given an agent card, every check below runs and a missing field fails: the card has a non-empty `id` and a 64-hex `owner.public_key`; if the leaf hop sets `card_id` it equals the card `id`; the card `id` is one of `workload_id`, the leaf `wimse_id`, or the leaf `card_id`; and the card owner key equals the leaf hop `public_key`. Without a card, a passing chain proves signature, expiry and attenuation only, is reported as not card-bound, and cannot satisfy a scope request. Offline verification resolves the leaf against the trust bundle's pinned cards by the same three identifiers, requires at least one match, and requires every match to bind.
+11. **Absence.** A tool receipt, card, or 0.3 `DelegationToken` with no chain envelope is valid under its existing rules. Lack of a chain is not a failure.
 
 Existing 0.3 `DelegationToken` objects remain valid under `verify_delegation`. This draft does not reinterpret their `signature` field and does not require them to grow `wimse_id`.
 

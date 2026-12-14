@@ -38,7 +38,8 @@ const SIGNED_FIELDS = ['envelope_version', 'domain', 'payload_type', 'payload', 
 const ENVELOPE_FIELDS = [...SIGNED_FIELDS, 'content_hash', 'signature'] as const;
 const HASH = /^[0-9a-f]{64}$/;
 const SIG = /^[0-9a-f]{128}$/;
-const ISO_TZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const RFC3339 = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:Z|([+-])([0-9]{2}):([0-9]{2}))$/;
+const OWNER_KEY = /^[0-9a-fA-F]{64}$/;
 const ROLE = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/;
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9_.:/*-]{0,127}$/;
 const SAFE_INT = 2 ** 53 - 1;
@@ -81,6 +82,51 @@ export interface ChainVerifyResult {
   chain?: DelegationChainV1;
   human_principal?: string;
   workload_id?: string;
+  card_bound?: boolean;
+}
+
+export interface WimseAgentCard {
+  id?: unknown;
+  owner?: { public_key?: unknown } | null;
+  capabilities?: unknown;
+}
+
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+/**
+ * Strict RFC 3339 date-time with a mandatory offset, as epoch milliseconds, or null.
+ * Matches the Python verifier: calendar-invalid dates (2027-02-30), hour 24,
+ * leap seconds, and offsets outside 00:00-23:59 are rejected, never rolled over.
+ */
+export function parseRfc3339(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const match = RFC3339.exec(value);
+  if (!match) return null;
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  let offsetMinutes = 0;
+  if (match[8] !== undefined) {
+    const offsetHours = Number(match[9]);
+    const offsetMins = Number(match[10]);
+    if (offsetHours > 23 || offsetMins > 59) return null;
+    offsetMinutes = (match[8] === '-' ? -1 : 1) * (offsetHours * 60 + offsetMins);
+  }
+  const millis = Number(((match[7] ?? '') + '000').slice(0, 3));
+  // Date.UTC maps years 0-99 to 1900-1999; setUTCFullYear does not.
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, millis);
+  return date.getTime() - offsetMinutes * 60_000;
+}
+
+function timeOf(value: string): number {
+  const millis = parseRfc3339(value);
+  if (millis === null) throw new WimseValidationError('timestamp must be an RFC 3339 timestamp with timezone');
+  return millis;
 }
 
 export class WimseValidationError extends Error {
@@ -117,12 +163,8 @@ function absoluteUri(value: unknown, field: string): string {
 }
 
 function isoTimestamp(value: unknown, field: string): string {
-  if (typeof value !== 'string' || !ISO_TZ.test(value)) {
-    throw new WimseValidationError(`${field} must be an ISO-8601 timestamp with timezone`);
-  }
-  const millis = Date.parse(value);
-  if (!Number.isFinite(millis)) {
-    throw new WimseValidationError(`${field} must be an ISO-8601 timestamp with timezone`);
+  if (typeof value !== 'string' || parseRfc3339(value) === null) {
+    throw new WimseValidationError(`${field} must be an RFC 3339 timestamp with timezone`);
   }
   return value;
 }
@@ -216,7 +258,7 @@ export function parseDelegationChainPayload(data: unknown): DelegationChainV1 {
   }
   const issuedAt = isoTimestamp(record.issued_at, 'issued_at');
   const expiresAt = isoTimestamp(record.expires_at, 'expires_at');
-  if (Date.parse(expiresAt) <= Date.parse(issuedAt)) {
+  if (timeOf(expiresAt) <= timeOf(issuedAt)) {
     throw new WimseValidationError('expires_at must be after issued_at');
   }
   if (!Array.isArray(record.hops) || record.hops.length === 0) {
@@ -327,9 +369,9 @@ export async function createDelegationChain(opts: {
     if (minutes <= 0 || minutes > maxTtl) {
       throw new WimseValidationError(`ttl_minutes must be in (0, ${maxTtl}] for high-risk human delegation`);
     }
-    expires = new Date(Date.parse(issued) + minutes * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    expires = new Date(timeOf(issued) + minutes * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
   } else {
-    const span = Date.parse(expires) - Date.parse(issued);
+    const span = timeOf(expires) - timeOf(issued);
     if (span <= 0) throw new WimseValidationError('expires_at must be after issued_at');
     if (span > maxTtl * 60_000) {
       throw new WimseValidationError(`human delegation TTL exceeds configured cap of ${maxTtl} minutes`);
@@ -362,17 +404,28 @@ export async function createDelegationChain(opts: {
   };
 }
 
+/**
+ * Verify a sibling DelegationChainV1 envelope. Fail-closed on first miss.
+ *
+ * `publicKeyHex` pins the human signer. When `agentCard` is given, the card's
+ * id and owner key must both bind the leaf hop. Without a card the result
+ * covers signature, expiry and attenuation only: `card_bound` is false and
+ * `requiredScopes` is refused.
+ */
 export async function verifyDelegationChainEnvelope(
   envelope: unknown,
   opts: {
-    publicKeyHex?: string;
-    agentCard?: { id?: string | null; owner?: { public_key?: string }; capabilities?: unknown };
+    publicKeyHex: string;
+    agentCard?: WimseAgentCard | null;
     requiredScopes?: string[];
     now?: Date;
     maxDepth?: number;
     maxTtlMinutes?: number;
-  } = {},
+  },
 ): Promise<ChainVerifyResult> {
+  if (typeof opts?.publicKeyHex !== 'string' || !OWNER_KEY.test(opts.publicKeyHex)) {
+    return { ok: false, reason: 'pinned public key is required' };
+  }
   // One copy: the key that is pinned, hashed, and verified is the same string.
   envelope = jsonSnapshot(envelope);
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) || !exactKeys(envelope, ENVELOPE_FIELDS)) {
@@ -386,7 +439,7 @@ export async function verifyDelegationChainEnvelope(
   if (typeof record.public_key !== 'string' || !HASH.test(record.public_key)) return { ok: false, reason: 'malformed envelope' };
   if (typeof record.signature !== 'string' || !SIG.test(record.signature)) return { ok: false, reason: 'malformed envelope' };
   if (typeof record.content_hash !== 'string' || !HASH.test(record.content_hash)) return { ok: false, reason: 'malformed envelope' };
-  if (opts.publicKeyHex != null && opts.publicKeyHex.toLowerCase() !== record.public_key) {
+  if (opts.publicKeyHex.toLowerCase() !== record.public_key) {
     return { ok: false, reason: 'public key mismatch' };
   }
 
@@ -425,13 +478,13 @@ export async function verifyDelegationChainEnvelope(
   const maxTtl = opts.maxTtlMinutes ?? DEFAULT_MAX_TTL_MINUTES;
   // Without this, a chain pre-minted with a future issued_at stays usable from
   // now until expires_at, bypassing the TTL cap.
-  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < Date.parse(payload.issued_at)) {
+  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < timeOf(payload.issued_at)) {
     return { ok: false, reason: 'human delegation not yet valid' };
   }
-  if (clock.getTime() >= Date.parse(payload.expires_at)) {
+  if (clock.getTime() >= timeOf(payload.expires_at)) {
     return { ok: false, reason: 'human delegation expired' };
   }
-  if (Date.parse(payload.expires_at) - Date.parse(payload.issued_at) > maxTtl * 60_000) {
+  if (timeOf(payload.expires_at) - timeOf(payload.issued_at) > maxTtl * 60_000) {
     return { ok: false, reason: 'human delegation TTL exceeds configured cap' };
   }
   if (payload.hops.length > maxDepth) return { ok: false, reason: 'delegation chain depth exceeded' };
@@ -441,7 +494,7 @@ export async function verifyDelegationChainEnvelope(
     const hop = payload.hops[index];
     if (seen.has(hop.wimse_id)) return { ok: false, reason: 'duplicate hop wimse_id' };
     seen.add(hop.wimse_id);
-    if (clock.getTime() >= Date.parse(hop.expires_at)) return { ok: false, reason: `hop ${index} expired` };
+    if (clock.getTime() >= timeOf(hop.expires_at)) return { ok: false, reason: `hop ${index} expired` };
     if (index === 0) {
       if (hop.parent_content_hash !== null) return { ok: false, reason: 'hop 0 parent_content_hash must be null' };
     } else {
@@ -453,7 +506,7 @@ export async function verifyDelegationChainEnvelope(
       if (!scopesAreSubset(hop.scopes, parent.scopes)) {
         return { ok: false, reason: `hop ${index} scope escalation` };
       }
-      if (Date.parse(hop.expires_at) > Date.parse(parent.expires_at)) {
+      if (timeOf(hop.expires_at) > timeOf(parent.expires_at)) {
         return { ok: false, reason: `hop ${index} expiry widens parent` };
       }
       if (parent.audience !== null) {
@@ -467,32 +520,19 @@ export async function verifyDelegationChainEnvelope(
   if (!scopesAreSubset(payload.hops[0].scopes, payload.granted_scopes)) {
     return { ok: false, reason: 'hop 0 exceeds human granted_scopes' };
   }
-  if (Date.parse(payload.hops[0].expires_at) > Date.parse(payload.expires_at)) {
+  if (timeOf(payload.hops[0].expires_at) > timeOf(payload.expires_at)) {
     return { ok: false, reason: 'hop 0 expiry exceeds human delegation expiry' };
   }
 
-  if (opts.agentCard) {
-    const cardId = opts.agentCard.id ?? null;
-    const lastHop = payload.hops[payload.hops.length - 1];
-    const aliases = new Set([payload.workload_id, lastHop.wimse_id]);
-    if (lastHop.card_id) aliases.add(lastHop.card_id);
-    if (cardId && !aliases.has(cardId) && payload.workload_id !== cardId) {
-      return { ok: false, reason: 'workload_id does not bind the agent card' };
-    }
-    const ownerKey = opts.agentCard.owner?.public_key;
-    if (
-      ownerKey &&
-      lastHop.card_id &&
-      lastHop.card_id === cardId &&
-      ownerKey.toLowerCase() !== lastHop.public_key
-    ) {
-      return { ok: false, reason: 'hop public_key does not match agent card owner key' };
-    }
+  const card = opts.agentCard ?? null;
+  if (card !== null) {
+    const reason = cardBindingFailure(card, payload);
+    if (reason !== null) return { ok: false, reason };
   }
 
   if (opts.requiredScopes && opts.requiredScopes.length > 0) {
-    if (!opts.agentCard) return { ok: false, reason: 'agent card required for scope intersection check' };
-    if (!intersectionAllows(opts.requiredScopes, opts.agentCard, payload.granted_scopes)) {
+    if (card === null) return { ok: false, reason: 'agent card required for scope intersection check' };
+    if (!intersectionAllows(opts.requiredScopes, card, payload.granted_scopes)) {
       return { ok: false, reason: 'requested scope exceeds human∩card intersection' };
     }
     const leaf = payload.hops[payload.hops.length - 1];
@@ -506,5 +546,33 @@ export async function verifyDelegationChainEnvelope(
     chain: payload,
     human_principal: payload.human_principal,
     workload_id: payload.workload_id,
+    card_bound: card !== null,
   };
+}
+
+/** Identifiers an agent card may use to bind the leaf hop of a parsed chain. */
+export function leafAliases(payload: DelegationChainV1): string[] {
+  const lastHop = payload.hops[payload.hops.length - 1];
+  const aliases = [payload.workload_id, lastHop.wimse_id];
+  if (lastHop.card_id !== null) aliases.push(lastHop.card_id);
+  return aliases;
+}
+
+/** Every check runs whenever a card is presented; a missing field fails. */
+function cardBindingFailure(card: unknown, payload: DelegationChainV1): string | null {
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return 'agent card must be a JSON object';
+  const record = card as Record<string, unknown>;
+  const cardId = record.id;
+  if (typeof cardId !== 'string' || cardId.length === 0) return 'agent card id is required to bind the chain';
+  const owner = record.owner;
+  const ownerKey =
+    owner && typeof owner === 'object' && !Array.isArray(owner) ? (owner as Record<string, unknown>).public_key : undefined;
+  if (typeof ownerKey !== 'string' || !OWNER_KEY.test(ownerKey)) {
+    return 'agent card owner public_key is required to bind the chain';
+  }
+  const lastHop = payload.hops[payload.hops.length - 1];
+  if (lastHop.card_id !== null && lastHop.card_id !== cardId) return 'leaf hop card_id does not match the agent card';
+  if (!leafAliases(payload).includes(cardId)) return 'workload_id does not bind the agent card';
+  if (ownerKey.toLowerCase() !== lastHop.public_key) return 'hop public_key does not match agent card owner key';
+  return null;
 }
