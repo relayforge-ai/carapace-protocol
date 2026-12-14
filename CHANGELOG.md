@@ -46,6 +46,9 @@ All notable changes to the Carapace Protocol are documented here.
   no card binding when that lookup missed. The leaf is now resolved by
   `workload_id`, leaf `wimse_id`, and leaf `card_id`; at least one pinned card
   must match and every match must bind. Revocation also covers hop `wimse_id`s.
+  A revocation entry may be any hop identifier. The previous
+  `[A-Za-z0-9_.:/-]` set could not name a percent-encoded, userinfo, or
+  query-bearing WIMSE id, so that hop could not be revoked.
 - **Signer pins are required.** `verify_delegation_chain_envelope` /
   `verifyDelegationChainEnvelope` and `verify_offline_trust_bundle` /
   `verifyOfflineTrustBundle` accepted any self-signed envelope when the

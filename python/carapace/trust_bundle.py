@@ -75,17 +75,26 @@ def _parse_time(value: Any, field: str = "timestamp") -> datetime:
     return parsed
 
 
+def _revocable_id(value: Any, field: str) -> str:
+    """Accept every hop identifier a chain can carry, so each one can be revoked.
+
+    The previous ``[A-Za-z0-9_.:/-]`` set rejected percent-encoded WIMSE ids,
+    query strings, and other URIs ``parse_hop`` allows. Those hops then could
+    not appear on the revocation list.
+    """
+    if not isinstance(value, str) or value != value.strip() or not value or len(value) > 512:
+        raise TrustBundleValidationError(f"{field} entries must be non-empty identifiers")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise TrustBundleValidationError(f"{field} entries must be non-empty identifiers")
+    return value
+
+
 def _id_list(value: Any, field: str) -> list[str]:
     if not isinstance(value, list):
         raise TrustBundleValidationError(f"{field} must be an array")
     if len(value) > 10_000:
         raise TrustBundleValidationError(f"{field} has too many entries")
-    cleaned: list[str] = []
-    for item in value:
-        if not isinstance(item, str) or _ID.fullmatch(item) is None:
-            raise TrustBundleValidationError(f"{field} entries must be non-empty identifiers")
-        cleaned.append(item)
-    return cleaned
+    return [_revocable_id(item, field) for item in value]
 
 
 def _public_keys(value: Any) -> list[str]:

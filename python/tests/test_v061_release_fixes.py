@@ -287,6 +287,28 @@ def test_offline_revocation_covers_hop_wimse_id():
     assert result.reason == "revoked card"
 
 
+@pytest.mark.parametrize(
+    "wimse_id",
+    [
+        "spiffe://plant/agent/dawes%2d12b",
+        "spiffe://plant/agent/dawes~12b",
+        "spiffe://user:secret@plant/agent/dawes",
+        "spiffe://plant/agent/dawes?revoked=1",
+    ],
+)
+def test_offline_revocation_covers_wimse_id_outside_the_legacy_charset(wimse_id):
+    """The old [A-Za-z0-9_.:/-] revocation set could not name these hop ids."""
+    human, caller = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    chain = _chain(human, caller, card_id=None, workload_id="agent-caller", wimse_id=wimse_id)
+    bundle = _bundle(human, [_card(caller)], revoked=[wimse_id])
+    result = verify_offline(chain, bundle, trusted_bundle_keys=[_hex(human)])
+    assert result.ok is False
+    assert result.reason == "revoked card"
+    for banned in ("", "   ", "spiffe://plant/agent/dawes\n"):
+        with pytest.raises(TrustBundleValidationError):
+            _bundle(human, [_card(caller)], revoked=[banned])
+
+
 def test_bundle_verification_requires_a_pinned_key():
     issuer = Ed25519PrivateKey.generate()
     bundle = _bundle(issuer, [])

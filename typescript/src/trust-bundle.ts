@@ -100,15 +100,26 @@ function iso(value: unknown, field: string): string {
   return value as string;
 }
 
+function revocableId(value: unknown, field: string): string {
+  // Same strings a hop wimse_id or card_id can carry. The previous
+  // [A-Za-z0-9_.:/-] set could not name a percent-encoded WIMSE id, so that
+  // hop could not be revoked.
+  if (typeof value !== 'string' || value !== value.trim() || value.length === 0 || Array.from(value).length > 512) {
+    throw new TrustBundleValidationError(`${field} entries must be non-empty identifiers`);
+  }
+  for (const char of value) {
+    const point = char.codePointAt(0)!;
+    if (point < 32 || point === 127) {
+      throw new TrustBundleValidationError(`${field} entries must be non-empty identifiers`);
+    }
+  }
+  return value;
+}
+
 function idList(value: unknown, field: string): string[] {
   if (!Array.isArray(value)) throw new TrustBundleValidationError(`${field} must be an array`);
   if (value.length > 10_000) throw new TrustBundleValidationError(`${field} has too many entries`);
-  return value.map((item) => {
-    if (typeof item !== 'string' || !ID.test(item)) {
-      throw new TrustBundleValidationError(`${field} entries must be non-empty identifiers`);
-    }
-    return item;
-  });
+  return value.map((item) => revocableId(item, field));
 }
 
 function publicKeys(value: unknown): string[] {

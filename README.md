@@ -80,6 +80,12 @@ pip install carapace-sdk
 Canonical package names for `v0.6.1` are `carapace-sdk` on npm and
 `carapace-sdk` on PyPI. Python imports use the `carapace` module.
 
+**Breaking change in 0.6.1:** `verify_delegation_chain_envelope` /
+`verifyDelegationChainEnvelope` and `verify_offline_trust_bundle` /
+`verifyOfflineTrustBundle` require the signer pin (`public_key_hex` /
+`publicKeyHex`). Omitting the pin is rejected. Offline delegation chains
+must also match a pinned card for the leaf agent. See the changelog.
+
 <br/>
 
 ## Audit-Friendly Clone

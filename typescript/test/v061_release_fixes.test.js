@@ -234,6 +234,28 @@ test('offline revocation covers the hop wimse_id', async () => {
   assert.equal(result.reason, 'revoked card');
 });
 
+test('offline revocation covers a wimse_id outside the legacy identifier charset', async () => {
+  const [human, caller] = await Promise.all([keyPair(), keyPair()]);
+  const oddIds = [
+    'spiffe://plant/agent/dawes%2d12b',
+    'spiffe://plant/agent/dawes~12b',
+    'spiffe://user:secret@plant/agent/dawes',
+    'spiffe://plant/agent/dawes?revoked=1',
+  ];
+  for (const wimseId of oddIds) {
+    const envelope = await chain(human, caller, { card_id: null, workload_id: 'agent-caller', wimse_id: wimseId });
+    const result = await verifyOffline(envelope, await bundle(human, [await card(caller)], [wimseId]), {
+      trustedBundleKeys: [await pubHex(human)],
+    });
+    assert.equal(result.ok, false, wimseId);
+    assert.equal(result.reason, 'revoked card');
+  }
+  const pinned = await card(caller);
+  for (const banned of ['', '   ', 'spiffe://plant/agent/dawes\n']) {
+    await assert.rejects(() => bundle(human, [pinned], [banned]), /non-empty identifiers/);
+  }
+});
+
 test('bundle verification requires a pinned key', async () => {
   const issuer = await keyPair();
   const signed = await bundle(issuer, []);
