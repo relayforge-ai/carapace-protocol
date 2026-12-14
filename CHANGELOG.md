@@ -23,7 +23,10 @@ All notable changes to the Carapace Protocol are documented here.
   `carapace bundle-create` / `carapace verify-offline --bundle-pubkey`
   (zero network I/O). `verify_offline` / `verifyOffline` require pinned
   bundle signer keys; chains and bundles with a future `issued_at` are
-  rejected, and revocation covers every hop `card_id`.
+  rejected, and revocation covers every hop `card_id`. The pin is taken
+  from one snapshot of the caller-supplied object and that same key is
+  what the signature check verifies. A non-string hop `card_id` fails
+  closed.
 
 ### Compatibility
 - Package versions remain **0.6.0** (no PyPI/npm publish, no release tag).

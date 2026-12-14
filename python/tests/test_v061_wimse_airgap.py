@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import socket
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -585,3 +586,81 @@ def test_revoked_intermediate_hop_card_rejects_chain():
     result = verify_offline(chain, revoked, trusted_bundle_keys=[human_hex])
     assert result.ok is False
     assert result.reason == "revoked card"
+
+
+class _FlipKey(Mapping):
+    """First ``public_key`` read is ``first``; every later read is ``then``."""
+
+    def __init__(self, data: dict, first: str, then: str):
+        self._data = dict(data)
+        self._first = first
+        self._then = then
+        self.reads = 0
+
+    def __getitem__(self, key):
+        if key == "public_key":
+            self.reads += 1
+            return self._first if self.reads == 1 else self._then
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+
+def test_guard_rejects_key_that_changes_between_pin_and_signature():
+    human = Ed25519PrivateKey.generate()
+    attacker = Ed25519PrivateKey.generate()
+    caller = Ed25519PrivateKey.generate()
+    card = _card(caller, scopes=["plant:replace_component"], expires_at=_future(120))
+    forged = _chain(attacker, caller, granted=["plant:replace_component"])
+    flipping = _FlipKey(forged, human.public_key().public_bytes_raw().hex(), attacker.public_key().public_bytes_raw().hex())
+    ran = {"n": 0}
+
+    @carapace_guarded_tool(
+        ["plant:replace_component"],
+        signing_key=_seed(Ed25519PrivateKey.generate()),
+        require_human_delegation=True,
+        trusted_human_keys=[human.public_key().public_bytes_raw().hex()],
+    )
+    def replace_component(tag: str) -> str:
+        ran["n"] += 1
+        return tag
+
+    with pytest.raises(CarapaceGuardError) as error:
+        replace_component(tag="TIC-101", agent_card=card, delegation_chain=flipping)
+    assert error.value.reason == "delegation"
+    assert ran["n"] == 0
+    assert replace_component.last_human_principal is None
+    assert flipping.reads >= 1
+
+
+def test_offline_pin_binds_the_key_that_verifies():
+    issuer = Ed25519PrivateKey.generate()
+    rogue = Ed25519PrivateKey.generate()
+    issuer_hex = issuer.public_key().public_bytes_raw().hex()
+    rogue_hex = rogue.public_key().public_bytes_raw().hex()
+    bundle = create_offline_trust_bundle(issuer_public_keys=[rogue_hex], pinned_cards=[], private_key=rogue)
+    receipt = create_receipt("plc.write", {}, {"ok": 1}, agent_id="x", private_key_bytes=_seed(rogue))
+    flipping = _FlipKey(bundle, issuer_hex, rogue_hex)
+    result = verify_offline(receipt, flipping, trusted_bundle_keys=[issuer_hex])
+    assert result.ok is False
+    assert flipping.reads >= 1
+
+
+def test_revocation_check_does_not_raise_on_non_string_hop_card_id():
+    human = Ed25519PrivateKey.generate()
+    agent = Ed25519PrivateKey.generate()
+    human_hex = human.public_key().public_bytes_raw().hex()
+    chain = _chain(human, agent, granted=["carapace:read:plc"])
+    chain["payload"]["hops"][0]["card_id"] = ["revoked-orchestrator"]
+    bundle = create_offline_trust_bundle(
+        issuer_public_keys=[human_hex],
+        pinned_cards=[],
+        revoked_card_ids=["revoked-orchestrator"],
+        private_key=human,
+    )
+    result = verify_offline(chain, bundle, trusted_bundle_keys=[human_hex])
+    assert result.ok is False

@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from .delegation import CapabilityEscalation, validate_capability_subset
 from .enforce import _extract_capability_ids
-from .receipt_protocol import HEX128, HEX64, content_hash
+from .receipt_protocol import HEX128, HEX64, content_hash, json_snapshot
 
 DOMAIN = "carapace.delegation-chain.v1"
 PAYLOAD_TYPE = "DelegationChainV1"
@@ -311,6 +311,8 @@ def verify_delegation_chain_envelope(
     max_ttl_minutes: int = DEFAULT_MAX_TTL_MINUTES,
 ) -> ChainVerifyResult:
     """Verify a sibling DelegationChainV1 envelope. Fail-closed on first miss."""
+    # One copy: the key that is pinned, hashed, and verified is the same string.
+    envelope = json_snapshot(envelope)
     if not isinstance(envelope, Mapping) or set(envelope) != _ENVELOPE_FIELDS:
         return ChainVerifyResult(False, "malformed envelope")
     if envelope.get("envelope_version") != ENVELOPE_VERSION or envelope.get("domain") != DOMAIN:

@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from .enforce import CapabilityDenied, CardExpired, enforce_all
 from .receipt import create_receipt
-from .receipt_protocol import canonical_bytes
+from .receipt_protocol import canonical_bytes, json_snapshot
 from .wimse import (
     DEFAULT_MAX_TTL_MINUTES,
     ChainVerifyResult,
@@ -287,13 +287,15 @@ def _authorize(
     if require_human_delegation or delegation_chain is not None:
         if delegation_chain is None:
             raise CarapaceGuardError("delegation", "human delegation chain is required")
-        # The chain is caller-supplied; any key verifies its own signature, so the
-        # human binding only holds when the signer is pinned by the server.
-        signer = delegation_chain.get("public_key")
+        # The chain is caller-supplied. Freeze it before the allowlist check so a
+        # later read cannot present a different embedded key to the verifier.
+        delegation_chain = json_snapshot(delegation_chain)
+        signer = delegation_chain.get("public_key") if isinstance(delegation_chain, Mapping) else None
         if not isinstance(signer, str) or signer.lower() not in trusted_human_keys:
             raise CarapaceGuardError("delegation", "delegation chain signer is not a trusted human key")
         chain_result = verify_delegation_chain_envelope(
             delegation_chain,
+            public_key_hex=signer.lower(),
             agent_card=card,
             required_scopes=scopes,
             max_ttl_minutes=max_human_ttl_minutes,
@@ -381,6 +383,8 @@ def carapace_guarded_tool(
                         found_chain = _chain_from_context(value)
                         if found_chain is not None:
                             chain = _coerce_chain(found_chain)
+            if chain is not None:
+                chain = json_snapshot(chain)
             card, chain_result = _authorize(
                 presented,
                 scopes,

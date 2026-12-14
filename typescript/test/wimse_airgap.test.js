@@ -272,3 +272,25 @@ test('revoked intermediate hop card rejects the chain offline', async () => {
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'revoked card');
 });
+
+test('bundle pin is the key that verifies, not a different later read', async () => {
+  const issuer = await keyPair();
+  const rogue = await keyPair();
+  const issuerPub = hexOf(await crypto.subtle.exportKey('raw', issuer.publicKey));
+  const roguePub = hexOf(await crypto.subtle.exportKey('raw', rogue.publicKey));
+  const bundle = await createOfflineTrustBundle({ issuerPublicKeys: [roguePub], pinnedCards: [], keyPair: rogue });
+  const receipt = await createReceipt('plc.write', {}, { ok: 1 }, { agentId: 'x', keyPair: rogue });
+  let reads = 0;
+  const flipping = new Proxy(bundle, {
+    get(target, prop, receiver) {
+      if (prop === 'public_key') {
+        reads += 1;
+        return reads === 1 ? issuerPub : roguePub;
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const result = await verifyOffline(receipt, flipping, { trustedBundleKeys: [issuerPub] });
+  assert.equal(result.ok, false);
+  assert.ok(reads >= 1);
+});

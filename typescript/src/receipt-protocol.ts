@@ -84,3 +84,17 @@ export function receiptPayload(receipt: Record<string, unknown>): Record<string,
   if ((receipt.signature === null) !== (receipt.public_key === null)) throw new Error('Incomplete signature');
   return Object.fromEntries(FIELDS.map(field => [field, receipt[field]]));
 }
+
+/** Copy one JSON value so a later read cannot substitute another signer. */
+export function jsonSnapshot(value: unknown): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') {
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((item) => jsonSnapshot(item));
+  if (typeof value === 'object') {
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) copy[key] = jsonSnapshot((value as Record<string, unknown>)[key]);
+    return copy;
+  }
+  return value;
+}

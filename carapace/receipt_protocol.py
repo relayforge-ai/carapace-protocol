@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -39,6 +40,27 @@ def _json_value(value: Any) -> None:
             _json_value(item)
         return
     raise ValueError("Receipt content must be JSON; implicit string conversion is forbidden")
+
+
+def json_snapshot(value: Any) -> Any:
+    """Copy one JSON value so a later read cannot substitute another signer.
+
+    Caller-supplied mappings are walked once. Strings are copied with
+    ``str.__str__`` so a ``str`` subclass cannot make ``lower()`` disagree
+    with the characters that are hashed and pinned.
+    """
+    if value is None or type(value) is bool or type(value) is int or type(value) is float:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, Mapping):
+        return {
+            str.__str__(key) if isinstance(key, str) else key: json_snapshot(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [json_snapshot(item) for item in value]
+    return value
 
 
 def canonical_bytes(value: Any) -> bytes:

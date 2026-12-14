@@ -2,7 +2,7 @@
  * WIMSE-AIMS DelegationChainV1 (RFC 0002) with human-principal binding.
  * Sibling v2 envelope — does not modify carapace.tool-receipt.v2.
  */
-import { contentHash } from './receipt-protocol';
+import { contentHash, jsonSnapshot } from './receipt-protocol';
 import { extractCapabilityIds } from './enforce';
 import { validateCapabilitySubset, CapabilityEscalation } from './delegation';
 
@@ -373,6 +373,8 @@ export async function verifyDelegationChainEnvelope(
     maxTtlMinutes?: number;
   } = {},
 ): Promise<ChainVerifyResult> {
+  // One copy: the key that is pinned, hashed, and verified is the same string.
+  envelope = jsonSnapshot(envelope);
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) || !exactKeys(envelope, ENVELOPE_FIELDS)) {
     return { ok: false, reason: 'malformed envelope' };
   }
@@ -384,7 +386,7 @@ export async function verifyDelegationChainEnvelope(
   if (typeof record.public_key !== 'string' || !HASH.test(record.public_key)) return { ok: false, reason: 'malformed envelope' };
   if (typeof record.signature !== 'string' || !SIG.test(record.signature)) return { ok: false, reason: 'malformed envelope' };
   if (typeof record.content_hash !== 'string' || !HASH.test(record.content_hash)) return { ok: false, reason: 'malformed envelope' };
-  if (opts.publicKeyHex && opts.publicKeyHex.toLowerCase() !== record.public_key) {
+  if (opts.publicKeyHex != null && opts.publicKeyHex.toLowerCase() !== record.public_key) {
     return { ok: false, reason: 'public key mismatch' };
   }
 
