@@ -8,6 +8,7 @@ import { verifyEval } from './attestation';
 import {
   WIMSE_CHAIN_DOMAIN,
   WIMSE_CHAIN_PAYLOAD_TYPE,
+  MAX_CLOCK_SKEW_SECONDS,
   verifyDelegationChainEnvelope,
 } from './wimse';
 
@@ -322,6 +323,9 @@ export async function verifyOfflineTrustBundle(
   }
 
   const clock = opts.now ?? new Date();
+  if (clock.getTime() + MAX_CLOCK_SKEW_SECONDS * 1000 < Date.parse(payload.issued_at)) {
+    return { ok: false, reason: 'trust bundle not yet valid', kind: 'bundle' };
+  }
   if (clock.getTime() >= Date.parse(payload.valid_until)) {
     return { ok: false, reason: 'trust bundle expired', kind: 'bundle' };
   }
@@ -331,9 +335,19 @@ export async function verifyOfflineTrustBundle(
 export async function verifyOffline(
   document: Record<string, unknown>,
   bundle: unknown,
-  opts: { now?: Date } = {},
+  opts: { trustedBundleKeys: string[]; now?: Date },
 ): Promise<OfflineVerifyResult> {
-  const bundleResult = await verifyOfflineTrustBundle(bundle, opts);
+  // A bundle lists its own signer as trusted, so without this pin any
+  // self-made bundle would verify.
+  if (!Array.isArray(opts?.trustedBundleKeys)) {
+    throw new TypeError('trustedBundleKeys must be an array of hex public keys');
+  }
+  const pinned = new Set(opts.trustedBundleKeys.filter((key) => typeof key === 'string').map((key) => key.toLowerCase()));
+  const signer = bundle && typeof bundle === 'object' ? (bundle as Record<string, unknown>).public_key : undefined;
+  if (typeof signer !== 'string' || !pinned.has(signer)) {
+    return { ok: false, reason: 'bundle signer is not a pinned trust anchor', kind: 'bundle', network_used: false };
+  }
+  const bundleResult = await verifyOfflineTrustBundle(bundle, { now: opts.now });
   if (!bundleResult.ok) {
     return { ok: false, reason: bundleResult.reason, kind: 'bundle', network_used: false };
   }
@@ -405,7 +419,9 @@ export async function verifyOffline(
   if (domain === WIMSE_CHAIN_DOMAIN || document.payload_type === WIMSE_CHAIN_PAYLOAD_TYPE) {
     const inner = document.payload as Record<string, unknown> | undefined;
     const workload = inner?.workload_id;
-    if (typeof workload === 'string' && revokedCards.has(workload)) {
+    const hops = Array.isArray(inner?.hops) ? (inner.hops as Array<Record<string, unknown> | null>) : [];
+    const revokedHop = hops.some((hop) => typeof hop?.card_id === 'string' && revokedCards.has(hop.card_id));
+    if ((typeof workload === 'string' && revokedCards.has(workload)) || revokedHop) {
       return { ok: false, reason: 'revoked card', kind: 'delegation_chain', revocation_checked: true };
     }
     const publicKey = document.public_key;
